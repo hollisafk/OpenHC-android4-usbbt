@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 设置页：使用外置蓝牙（插 USB 蓝牙接收器，自己当蓝牙主机） -->
+    <string name="settings_usbbt">使用外置蓝牙</string>
+    <string name="settings_usbbt_hint_off">车机系统蓝牙正常时不用开。扫码后手机一直连不上的话（多半是车机不让应用开蓝牙监听），插一个标准 USB 蓝牙接收器，打开这一项再点「启用」。</string>
+    <string name="settings_usbbt_hint_on">蓝牙监听和二维码里的地址都走这颗 USB 接收器，不再碰车机的系统蓝牙。开着时请让它一直插在 USB 口上，拔掉会自动停用。</string>
+    <string name="settings_usbbt_note">要求：标准 HCI 蓝牙接收器（USB 接口类型 0xE0/0x01/0x01）。CSR8510、RTL8761、BCM20702 这类成品都能用；需要先装厂商固件的定制模块不行。首次启用会弹系统授权框，勾「默认用于此设备」，以后插上就自动生效。</string>
+    <string name="settings_usbbt_status">状态</string>
+    <string name="settings_usbbt_starting">正在初始化，最多十几秒…</string>
+    <string name="settings_usbbt_device">接收器</string>
+    <string name="settings_usbbt_address">蓝牙地址</string>
+    <string name="settings_usbbt_controller">控制器</string>
+    <string name="settings_usbbt_none">—</string>
+    <string name="settings_usbbt_no_dongle_empty">没找到（USB 口上什么设备都没有）</string>
+    <string name="settings_usbbt_no_dongle_other">没找到（USB 上现有 %1$d 个设备，都不是蓝牙接收器）</string>
+    <string name="settings_usbbt_enable">启用</string>
+    <string name="settings_usbbt_disable">停止</string>
+    <string name="settings_usbbt_recheck">重新检测</string>
+    <string name="settings_usbbt_controller_value">蓝牙 %1$s · %2$s · 每包 %3$d 字节 × %4$d</string>
+    <string name="settings_usbbt_on">外置蓝牙已启用</string>
+    <string name="settings_usbbt_failed">没能启用：%1$s</string>
+    <string name="settings_usbbt_scan_hint">插上接收器会自动检测；换了接收器就点一次「重新检测」。启用成功后重新点一次「开始连接」，二维码里的地址才会换成接收器的。</string>
+    <string name="settings_usbbt_fallback">现在还没跑起来，蓝牙这一段仍走车机的系统蓝牙。</string>
+    <string name="settings_usbbt_paired">已配对手机</string>
+    <string name="settings_usbbt_paired_none">还没有（手机扫码连上一次后会自动记下）</string>
+    <string name="settings_usbbt_paired_value">%1$d 台，可在「车机主动连接」里直接回连</string>
+    <string name="settings_reconnect_phone_external_note">外置蓝牙模式下由这颗接收器直接拨手机。列表里是和外置接收器配对过的手机：先用扫码连上一次，之后就能在这里一键回连；没连过的也可以手填地址。</string>
+    <string name="settings_reconnect_phone_none_external">外置接收器还没有配对过手机。先用扫码连上一次（配对记录会自动记下），或者在下面直接填手机的蓝牙地址。</string>
+
+    <!-- 参考 CarUp：接收器对外报的名字、可被发现、已配对设备（连接 / 取消配对） -->
+    <string name="settings_usbbt_name">蓝牙名称</string>
+    <string name="settings_usbbt_name_hint">手机蓝牙列表里显示的名字。改完点「保存」，手机那边刷新一下就能看到新名字。</string>
+    <string name="settings_usbbt_name_save">保存</string>
+    <string name="settings_usbbt_name_saved">名字已改成「%1$s」</string>
+    <string name="settings_usbbt_name_failed">名字没改成功（接收器不在运行）</string>
+    <string name="settings_usbbt_discoverable">可被发现</string>
+    <string name="settings_usbbt_discoverable_on">开着：手机在蓝牙设置里能搜到它，可以手动配对</string>
+    <string name="settings_usbbt_discoverable_off">关着：搜不到，但配对过的手机照样能连</string>
+    <string name="settings_usbbt_paired_title">已配对的设备</string>
+    <string name="settings_usbbt_paired_empty">还没有配对过手机。手机扫一次码，配对记录会自动存下来。</string>
+    <string name="settings_usbbt_pair_connect">连接</string>
+    <string name="settings_usbbt_pair_forget">取消配对</string>
+    <string name="settings_usbbt_pair_forgotten">已取消 %1$s 的配对</string>
+    <string name="settings_usbbt_pair_hint">配对记录存在本应用里（系统蓝牙的「已配对设备」看不到这颗接收器的）。取消配对后，手机要重新扫一次码或重新手动配对。</string>
+
+    <!-- 外置蓝牙模式下：「车机蓝牙地址」这一行改成只读（地址由接收器自己提供，不给手填入口） -->
+    <string name="settings_bt_external">车机蓝牙地址（外置接收器）</string>
+    <string name="settings_bt_external_hint">开着外置蓝牙时，二维码里的地址就是这颗 USB 接收器的地址，由它自己提供，不用手填。车机自带的系统蓝牙这时不参与。</string>
+    <string name="settings_bt_external_missing">接收器还没就绪，地址稍后自动出现</string>
+</resources>

@@ -1,0 +1,17 @@
+// 仅本机构建用：把依赖仓库指向阿里云镜像。
+// repo.maven.apache.org 在本机只有 50 KB/s 级，等一个 bcprov 的 jar 就要几分钟；
+// 镜像能到 10 MB/s 级，构建时间差一个数量级。
+//
+// 用法：./gradlew -I aliyun-mirror.init.gradle <任务>
+settingsEvaluated { settings ->
+    settings.pluginManagement.repositories {
+        maven { url 'https://maven.aliyun.com/repository/gradle-plugin' }
+        maven { url 'https://maven.aliyun.com/repository/google' }
+        maven { url 'https://maven.aliyun.com/repository/public' }
+        gradlePluginPortal()
+    }
+    settings.dependencyResolutionManagement.repositories {
+        maven { url 'https://maven.aliyun.com/repository/google' }
+        maven { url 'https://maven.aliyun.com/repository/public' }
+    }
+}

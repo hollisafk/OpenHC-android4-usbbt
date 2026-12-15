@@ -5,8 +5,8 @@
 > ## 本仓库说明（请先读）
 >
 > **参考来源**：本仓库衍生自 [LinkeZhang/OpenHC](https://github.com/LinkeZhang/OpenHC) 的 **`android4-support`** 分支，
-> 基线版本 `0.3.2-android4`（2026-12-01）。上游项目采用 **GPL-3.0**，本仓库完整保留其 `LICENSE` 与版权声明，
-> 并同样以 GPL-3.0 发布。感谢原作者 LinkeZhang 及 GGBondLab 的工作。
+> 基线版本 `0.3.8-android4`（`7c10be4`，2026-12-09；2026-12-15 已同步上游 0.3.3～0.3.8）。上游项目采用 **GPL-3.0**，
+> 本仓库完整保留其 `LICENSE` 与版权声明，并同样以 GPL-3.0 发布。感谢原作者 LinkeZhang 及 GGBondLab 的工作。
 >
 > **主要修改点**（相对上述基线，详细清单见 [FORK_NOTES.md](FORK_NOTES.md)）：
 >

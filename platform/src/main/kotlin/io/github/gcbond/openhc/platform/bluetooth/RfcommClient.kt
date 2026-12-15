@@ -116,44 +116,95 @@ class RfcommClient(
         } catch (e: SecurityException) {
             // 安卓 12 起停扫描要扫描权限；没有就不停，只是连得慢些。
         }
-        val client = try {
-            openByChannel(device) ?: openBySdp(device)
-        } catch (e: IOException) {
-            return failConnect("建 socket 失败：${describe(e)}")
-        } catch (e: SecurityException) {
-            return failConnect("没有蓝牙权限（安卓 12 起要「附近的设备」权限）：${describe(e)}")
-        }
-        // 按 SDP 连时 connect 先查服务的通道号，再建链；对端没在听或查不到服务都在这里失败。
-        try {
-            client.connect()
-        } catch (e: IOException) {
-            closeQuietly(client)
-            return failConnect("连接失败：${describe(e)}")
-        } catch (e: SecurityException) {
-            closeQuietly(client)
-            return failConnect("没有蓝牙权限：${describe(e)}")
-        }
+        val dialed = connect(device) ?: return
+        val client = dialed.socket
         val keep = synchronized(lock) {
             if (!closed) socket = client
             !closed
         }
         if (!keep) return closeQuietly(client)
         daemon("$threadName-write") { writeLoop(client) }
-        if (!isClosed()) events.onConnected()
+        if (isClosed()) return closeQuietly(client)
+        events.onConnected()
         readLoop(client)
     }
 
-    /** 按 [channel] 直连用的 socket；没给通道号或拿不到系统接口时返回 null（改按 SDP）。 */
+    /**
+     * 建 socket 并连上；最终失败在这里上报并返回 null。
+     *
+     * 给了 [channel] 就只按这个通道号直连（不查 SDP）：有的车机蓝牙栈（实测 Smartisan TNT go，安卓 9 深度定制）
+     * 按 SDP 连是坏的——SDP 查询成功、应答里明明带着通道号（抓包可见），但栈拿到通道号之后不发 RFCOMM 建链，
+     * 直接失败成 `read failed, socket might closed or timeout, read ret: -1`。等多久都没用。
+     * 所以这类车机改由上层按通道号逐个试（连上后握手不成就算这个通道不对，换下一个），
+     * 这里只负责「按指定通道连上」这一件事，不做任何试探——试探会把手机的蓝牙状态搅乱。
+     *
+     * 没给 [channel] 就按 [uuid] 查 SDP 连，这是正常车机的路。
+     */
+    private fun connect(device: BluetoothDevice): Dialed? {
+        if (channel != null) {
+            val client = try {
+                openByChannel(device)
+            } catch (e: IOException) {
+                failConnect("建 socket 失败：${describe(e)}")
+                return null
+            } catch (e: SecurityException) {
+                failConnect("没有蓝牙权限：${describe(e)}")
+                return null
+            }
+            if (client == null) {
+                failConnect("按通道号 $channel 直连的系统接口用不了")
+                return null
+            }
+            try {
+                client.connect()
+                return Dialed(client)
+            } catch (e: IOException) {
+                closeQuietly(client)
+                failConnect("按通道号 $channel 连不上手机：${describe(e)}")
+                return null
+            } catch (e: SecurityException) {
+                closeQuietly(client)
+                failConnect("没有蓝牙权限：${describe(e)}")
+                return null
+            }
+        }
+        val sdpClient = try {
+            openBySdp(device)
+        } catch (e: IOException) {
+            failConnect("建 socket 失败：${describe(e)}")
+            return null
+        } catch (e: SecurityException) {
+            failConnect("没有蓝牙权限（安卓 12 起要「附近的设备」权限）：${describe(e)}")
+            return null
+        }
+        try {
+            sdpClient.connect()
+            return Dialed(sdpClient)
+        } catch (e: IOException) {
+            closeQuietly(sdpClient)
+            failConnect("连接失败：${describe(e)}")
+            return null
+        } catch (e: SecurityException) {
+            closeQuietly(sdpClient)
+            failConnect("没有蓝牙权限：${describe(e)}")
+            return null
+        }
+    }
+
+    /** 连上的 socket。 */
+    private class Dialed(val socket: BluetoothSocket)
+
+    /** 按 [channel] 直连用的 socket；没给通道号或拿不到系统接口时返回 null。 */
     private fun openByChannel(device: BluetoothDevice): BluetoothSocket? {
         val ch = channel ?: return null
         return try {
             val method = BluetoothDevice::class.java.getMethod(METHOD_BY_CHANNEL, Int::class.javaPrimitiveType)
             (method.invoke(device, ch) as BluetoothSocket).also { note("按通道号 $ch 直连${linkText()}") }
         } catch (e: Exception) {
-            note("按通道号直连的系统接口用不了（${describe(e)}），改按 SDP 查 $uuid")
+            note("按通道号直连的系统接口用不了（${describe(e)}）")
             null
         } catch (e: SecurityException) {
-            note("按通道号直连被系统拦了（${describe(e)}），改按 SDP 查 $uuid")
+            note("按通道号直连被系统拦了（${describe(e)}）")
             null
         }
     }

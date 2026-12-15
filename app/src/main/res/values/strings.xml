@@ -21,7 +21,7 @@
     <string name="settings_reconnect_reminder_message">当前连接还在按改动前的设置，改了的项：\n%1$s\n\n要生效请先「停止」，再重新连接。</string>
     <string name="settings_reconnect_reminder_projection">投屏中也能改，但要断开重连才按新设置走。</string>
     <string name="settings_reconnect_reminder_ok">知道了</string>
-    <string name="action_grant_vpn">去授权</string>
+    <string name="action_grant_vpn">授权 VPN（可选）</string>
     <string name="action_reset_trust">清除配对记录并重试</string>
     <string name="action_save">保存</string>
     <string name="action_clear">清除</string>
@@ -70,7 +70,7 @@
     <!-- 提示与错误 -->
     <string name="notice_identity_missing">安装包不完整，连不了手机，请重新安装。</string>
     <string name="notice_identity_invalid">安装包不完整，连不了手机（%1$s），请重新安装。</string>
-    <string name="notice_vpn_required">有线连接需要 VPN 授权：只用来建一块本应用专用的虚拟网卡连手机，不影响车机自己上网。</string>
+    <string name="notice_vpn_required">这次连接没能建起虚拟网卡，改用自带的协议栈再试一次也行；想让它走更快的系统转发，可以授权 VPN（只用来建一块本应用专用的虚拟网卡连手机，不影响车机自己上网）。</string>
     <string name="notice_vpn_unavailable">这台车机不能用 VPN，无法有线连接：%1$s</string>
     <string name="notice_trust_corrupt">配对记录文件损坏（%1$s）。清除后，已配对的手机都要重新输入连接码。</string>
     <string name="notice_trust_unavailable">读不了配对记录：%1$s</string>
@@ -120,7 +120,8 @@
     <string name="settings_fps">画面流畅度（帧率）</string>
     <string name="settings_fps_auto">自动：按屏幕刷新率（%1$d fps）</string>
     <string name="settings_fps_fixed">%1$d 帧</string>
-    <string name="settings_fps_hint">帧率高于屏幕刷新率时，画面会隔几秒跳一下。</string>
+    <string name="settings_fps_hint">帧率高于屏幕刷新率时，画面会隔几秒跳一下。车机解码器跟不上时，画面会越来越不跟手，降到 30 帧通常就顺了。</string>
+    <string name="settings_fps_software_hint">软件解码已开：声明帧率最高 30 帧。</string>
     <string name="settings_bt">车机蓝牙地址</string>
     <string name="settings_bt_current_property">当前使用：%1$s（读自车机系统）</string>
     <string name="settings_bt_current_manual">当前使用：%1$s（手动填写）</string>

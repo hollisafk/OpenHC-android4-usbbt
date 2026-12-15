@@ -5,6 +5,7 @@ import android.net.wifi.WifiManager
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
+import io.github.gcbond.openhc.platform.compat.PlatformCompat
 
 /** 车主在设置里填的车机自带热点：名称、密码、频段。toString 不含名称和密码。 */
 class CarHotspotSettings(val networkName: String, val passphrase: String, val band: WifiBand) {
@@ -54,7 +55,7 @@ class CarHotspot(
         handler.post {
             stopped = true
             handler.removeCallbacksAndMessages(null)
-            thread.quitSafely()
+            PlatformCompat.quitThread(thread)
         }
     }
 

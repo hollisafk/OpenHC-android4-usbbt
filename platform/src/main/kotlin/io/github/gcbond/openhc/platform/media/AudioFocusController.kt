@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
+import io.github.gcbond.openhc.platform.compat.PlatformCompat
 import java.io.Closeable
 import java.util.EnumMap
 
@@ -76,13 +77,8 @@ class AudioFocusController(context: Context, private val listener: Listener) : C
                 reportMediaFocus()
                 closed = true
             }
-            // quitSafely 是 API 18 才有；4.1 上用 quit()（同样会处理完已投递的消息再退出）。
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.JELLY_BEAN_MR2) {
-                thread.quitSafely()
-            } else {
-                @Suppress("DEPRECATION")
-                thread.quit()
-            }
+            // quitSafely 是 API 18 才有；低版本在 PlatformCompat 里退化成 quit()。
+            PlatformCompat.quitThread(thread)
         }
     }
 

@@ -86,8 +86,10 @@ fun AudioUsage.trackAttributes(): TrackAttributes {
 private fun AudioUsage.plain(): TrackAttributes = when (this) {
     AudioUsage.MEDIA -> TrackAttributes(USAGE_MEDIA, CONTENT_TYPE_MUSIC, "")
     AudioUsage.NAVIGATION -> TrackAttributes(USAGE_ASSISTANCE_NAVIGATION_GUIDANCE, CONTENT_TYPE_SPEECH, "")
+    // 低版本必须退回媒体用途，不能用 USAGE_ASSISTANCE_SONIFICATION：后者在安卓 7.x 及以下被映射成
+    // STREAM_SYSTEM，跟着系统音量档走（见 [attributes] 的说明）。
     AudioUsage.ASSISTANT -> TrackAttributes(
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) USAGE_ASSISTANT else USAGE_ASSISTANCE_SONIFICATION,
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) USAGE_ASSISTANT else USAGE_MEDIA,
         CONTENT_TYPE_SPEECH,
         "",
     )
@@ -109,7 +111,13 @@ fun AudioUsage.legacyStreamType(): Int = when (this) {
 
 /**
  * 音轨用的 AudioAttributes。**只在 API 21+ 调用**（`AudioAttributes` 是 API 21 才有）。
- * 提示与语音在安卓 8.0 起用 `USAGE_ASSISTANT`；更低的版本没有它，用 `USAGE_ASSISTANCE_SONIFICATION`。
+ *
+ * 提示与语音在安卓 8.0 起用 `USAGE_ASSISTANT`；更低的版本没有它。
+ *
+ * 低版本这里**必须退回媒体用途**，不能用 `USAGE_ASSISTANCE_SONIFICATION`：后者在安卓 7.x 及以下被映射成
+ * `STREAM_SYSTEM`，跟着系统音量档走。实测 rk3399（安卓 7.1.2）车机 STREAM_SYSTEM 是 5/15、STREAM_MUSIC 是
+ * 11/15，小艺的回答比音乐小一大截（`dumpsys media.audio_flinger` 里那一路的 Type 是 1，就是 STREAM_SYSTEM）。
+ * 退回媒体用途后跟音乐同一个音量档，音色不变（内容类型仍是语音）。
  */
 @android.annotation.TargetApi(Build.VERSION_CODES.LOLLIPOP)
 fun AudioUsage.attributes(): AudioAttributes {
@@ -122,7 +130,7 @@ fun AudioUsage.attributes(): AudioAttributes {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 AudioAttributes.USAGE_ASSISTANT
             } else {
-                AudioAttributes.USAGE_ASSISTANCE_SONIFICATION
+                AudioAttributes.USAGE_MEDIA
             },
         ).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
         AudioUsage.CALL -> builder.setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)

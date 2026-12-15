@@ -12,6 +12,9 @@ package io.github.gcbond.openhc.platform.media
  *
  * 来电、通话中：媒体在本地静音（不告诉手机，手机自己会处理它的音乐），挂断后恢复。语音助手在用（[assistantStateChanged]）：
  * 媒体在本地压低，空闲后恢复；手机没报空闲时 [ASSISTANT_STATE_MAX_MILLIS] 后自己恢复。
+ * **压低只在助手的声音另有单独一路时才做**（这次会话里出现过助手那一路的播放器，见 [assistantOnOwnBus]）：
+ * 不分流的手机（实测鸿蒙 4.2 的 Mate 40）把助手的声音混在媒体那一路里，压媒体等于把助手自己压到三成，
+ * 听起来就是「小艺的声音很小」。
  *
  * 手机要焦点时带着它要的类型（[phoneRequested] 的 gain），照它申请：不分流的手机播报导航时只发「短暂、压低别人」，
  * 不能因此长期拿走车机收音机的焦点。已经拿着时只往更强的升级（短暂 → 长期），不往下降。
@@ -163,6 +166,14 @@ class AudioFocusPolicy(private val systemDucks: Boolean) {
     /** 语音助手在用：到这个时间还没报空闲就当空闲；null 表示空闲。 */
     private var assistantUntil: Long? = null
 
+    /**
+     * 语音助手的声音是不是有自己单独一路（这次设备会话里出现过）。
+     *
+     * 只有这样才能压低媒体给它让位。不分流的手机（实测鸿蒙 4.2 的 Mate 40）把助手的声音混在媒体那一路里，
+     * 压低媒体等于把助手一起压到三成，听起来就是「小艺的声音很小」，跟车机音量键没关系。
+     */
+    private var assistantOnOwnBus = false
+
     // ---------------- 输入 ----------------
 
     /**
@@ -219,6 +230,12 @@ class AudioFocusPolicy(private val systemDucks: Boolean) {
         slot.sounding++
         slot.soundStoppedAt = null
         val out = ArrayList<Command>(2)
+        // 助手的声音真的单独占了一路：这时压低媒体才是给它让位，而不是把它自己压下去。
+        // 立刻重新算一遍音量：语音助手状态往往比声音早到，那时还不知道有没有单独一路。
+        if (usage == AudioUsage.ASSISTANT && !assistantOnOwnBus) {
+            assistantOnOwnBus = true
+            applyAll(out)
+        }
         if (!slot.state.active && (usage != AudioUsage.MEDIA || !phoneEverSent)) request(slot, gainOf(usage), nowMillis, out)
         update(nowMillis, out)
         return out
@@ -368,6 +385,8 @@ class AudioFocusPolicy(private val systemDucks: Boolean) {
         applyAll(out)
         phoneToldLoss = false
         phoneEverSent = false
+        // 一次设备会话结束：「助手有没有单独一路」要重新判断，下次连接可能换了手机或换了分流策略。
+        assistantOnOwnBus = false
         for (slot in slots.values) if (!slot.state.active) slot.clearSelf()
         return out
     }
@@ -458,7 +477,9 @@ class AudioFocusPolicy(private val systemDucks: Boolean) {
         if (slot.usage == AudioUsage.MEDIA) {
             if (callPhase != CallPhase.IDLE) {
                 level = Level.MUTED
-            } else if (assistantUntil != null && level == Level.NORMAL) {
+            } else if (assistantUntil != null && assistantOnOwnBus && level == Level.NORMAL) {
+                // 只在助手的声音另有单独一路时才压低：混在媒体里的手机（鸿蒙 4.2 实测不分流）
+                // 压媒体等于压助手自己，听起来就是「小艺声音很小」。
                 level = Level.DUCKED
             }
         }

@@ -11,6 +11,7 @@ import io.github.gcbond.openhc.core.dmsdp.audio.AudioRoute
 import io.github.gcbond.openhc.core.dmsdp.audio.AudioStreamInfo
 import io.github.gcbond.openhc.core.dmsdp.audio.AudioStreamListener
 import io.github.gcbond.openhc.core.dmsdp.audio.CarAudioFocus
+import io.github.gcbond.openhc.core.dmsdp.audio.ControlAudioSupersede
 import io.github.gcbond.openhc.core.dmsdp.audio.PcmByteOrder
 import io.github.gcbond.openhc.core.dmsdp.audio.PhoneAudioFocus
 import io.github.gcbond.openhc.core.dmsdp.audio.PhoneCallPhase
@@ -19,6 +20,7 @@ import io.github.gcbond.openhc.platform.media.AudioFocusPolicy
 import io.github.gcbond.openhc.platform.media.AudioPlayer
 import io.github.gcbond.openhc.platform.media.AudioTuning
 import io.github.gcbond.openhc.platform.media.AudioUsage
+import io.github.gcbond.openhc.platform.media.CallVolumeGate
 import io.github.gcbond.openhc.settings.AudioPreferences
 import io.github.gcbond.openhc.settings.DiagnosticLog
 import java.io.Closeable
@@ -65,6 +67,12 @@ internal class AudioOutput(
 
     /** 最近一次收到控制连接上的声音的时间（elapsedRealtime）；在 [lock] 里读写。 */
     private var lastControlAudioAt = Long.MIN_VALUE / 2
+
+    /** 最近一次收到数据连接上声音的时间（elapsedRealtime），从没收到过是 [ControlAudioSupersede.NEVER]；在 [lock] 里读写。 */
+    private var lastDataAudioAt = ControlAudioSupersede.NEVER
+
+    /** 因为控制连接那一路是重复的、被丢掉的包数（统计行里显示）。 */
+    private var supersededPackets = 0L
     private var focus: AudioFocusController? = null
     private var closed = false
     private var muted = 0L
@@ -111,6 +119,8 @@ internal class AudioOutput(
         fun sound(on: Boolean) {
             if (on == sounding || (on && finished)) return
             sounding = on
+            // 通话那一路在响时，车机音量键要改成调通话音量（见 [CallVolumeGate]）。跟焦点无关，先报。
+            if (usage == AudioUsage.CALL) CallVolumeGate.setCallTrack(this@AudioOutput, on)
             val controller = focusController() ?: return
             if (on) controller.soundStarted(usage) else controller.soundStopped(usage)
         }
@@ -137,7 +147,11 @@ internal class AudioOutput(
                     PhoneCallPhase.ACTIVE -> AudioFocusPolicy.CallPhase.ACTIVE
                     null -> null
                 }
-                if (phase != null) focusController()?.callStateChanged(phase)
+                if (phase != null) {
+                    // 手机报来电 / 通话中：车机音量键改成调通话音量（见 [CallVolumeGate]）。
+                    CallVolumeGate.setCallPhase(this, phase != AudioFocusPolicy.CallPhase.IDLE)
+                    focusController()?.callStateChanged(phase)
+                }
             }
             is AudioEvent.PhoneVoiceState -> focusController()?.assistantStateChanged(event.active)
             is AudioEvent.StreamRouted ->
@@ -185,8 +199,30 @@ internal class AudioOutput(
                 if (muted == 1L) DiagnosticLog.log(TAG, "[$attemptId] 载荷不像声音（多半还有一层没解开），静音不放；看分帧识别的日志和抓包")
                 return
             }
+            val control = packet.stream.dataSessionId.startsWith(AudioStreamInfo.CONTROL_SESSION_ID)
+            val now = SystemClock.elapsedRealtime()
+            if (control) {
+                lastControlAudioAt = now
+            } else {
+                lastDataAudioAt = now
+            }
+            // 数据连接已经在送声音时，控制连接那一路送的是同一份声音，丢掉，免得两个播放器各放一遍（见 ControlAudioSupersede）。
+            if (ControlAudioSupersede.drop(control, now, lastDataAudioAt)) {
+                supersededPackets++
+                if (supersededPackets == 1L) {
+                    // 之前从控制连接建出来的播放器也一起关掉：它里面还攒着同一份声音的旧数据，留着会继续放一遍。
+                    val dup = streams.values.filter { it.key.dataSessionId.startsWith(AudioStreamInfo.CONTROL_SESSION_ID) }
+                    for (stream in dup) streams.remove(stream.key)
+                    stale += dup
+                    DiagnosticLog.log(
+                        TAG,
+                        "[$attemptId] 数据连接已经在送声音，控制连接那一路是重复的，丢掉不放" +
+                            if (dup.isEmpty()) "（累计在统计里）" else "（关掉控制连接的 ${dup.size} 个播放器）",
+                    )
+                }
+                return
+            }
             val stream = streamFor(packet, stale) ?: return
-            if (packet.stream.dataSessionId.startsWith(AudioStreamInfo.CONTROL_SESSION_ID)) lastControlAudioAt = SystemClock.elapsedRealtime()
             val target = stream.player
             when (packet.codec) {
                 AudioCodec.PCM -> target.queuePcm(
@@ -197,9 +233,10 @@ internal class AudioOutput(
             stream.packets++
             if (stream.packets % STATS_EVERY == 0L) {
                 val underruns = target.trackUnderruns?.let { "，音轨欠载 $it 次" } ?: ""
+                val dup = if (supersededPackets > 0) "，控制连接重复丢 $supersededPackets 包" else ""
                 DiagnosticLog.log(
                     TAG,
-                    "[$attemptId] ${stream.label()}已送进播放器 ${stream.packets} 包（静音 $muted）；${target.latency ?: "延迟还没测到"}；" +
+                    "[$attemptId] ${stream.label()}已送进播放器 ${stream.packets} 包（静音 $muted$dup）；${target.latency ?: "延迟还没测到"}；" +
                         "起播压回丢 ${target.startTrimmedMillis}ms，削峰丢 ${target.trimmedMillis}ms（${target.trimmedChunks} 块），" +
                         "突发超限丢 ${target.droppedMillis}ms，放空 ${target.starvations} 次$underruns",
                 )
@@ -227,6 +264,8 @@ internal class AudioOutput(
             streams.values.toList().also { streams.clear() }
         }
         for (stream in all) stream.finish()
+        // 连接收尾：把「在通话」的标记撤掉，音量键交还系统。
+        CallVolumeGate.clear(this)
         // 各路的「停止出声」已经投给焦点控制；它在这些之后放掉全部焦点、停线程。
         synchronized(lock) { focus.also { focus = null } }?.close()
         synchronized(lock) { capture }?.close()

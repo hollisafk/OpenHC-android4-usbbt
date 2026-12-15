@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 有线连接方式：自动 / 总是 TUN / 总是用户态协议栈 -->
+    <string name="settings_wired_mode">有线连接方式</string>
+    <string name="settings_wired_mode_auto">自动</string>
+    <string name="settings_wired_mode_tun">TUN</string>
+    <string name="settings_wired_mode_user_stack">用户态协议栈</string>
+    <string name="settings_wired_mode_hint">下次有线连接生效。自动：有 VPN 授权走 TUN（内核转发，更快），没有就改用用户态协议栈（不需要任何授权）。总是 TUN：车机上常开代理（Clash 之类）时会和它抢 VPN，可能连不上。总是用户态协议栈：完全不碰 VPN，和代理共存，但纯软件跑 TCP，比 TUN 慢一些。</string>
+    <string name="settings_wired_mode_note_auto">当前：%1$s</string>
+    <string name="settings_wired_mode_note_tun">没有 VPN 授权时会明确提示去授权，不会自动改用用户态协议栈。</string>
+    <string name="settings_wired_mode_note_user_stack">不需要 VPN 授权，也不会和车机上的代理应用抢 VPN。性能不如 TUN。</string>
+    <!-- 「总是 TUN」档下缺授权时的提示：授权是必须的，不给「也可以改用协议栈」的退路。 -->
+    <string name="notice_vpn_required_tun_mode">设置里选了「总是 TUN」，这次连接需要 VPN 授权才能建虚拟网卡（只用来连手机，不影响车机自己上网）。点下面的按钮去授权；不想授权的话，把设置里的「有线连接方式」改成「自动」或「用户态协议栈」。</string>
+    <string name="action_grant_vpn_required">授权 VPN（必须）</string>
+</resources>

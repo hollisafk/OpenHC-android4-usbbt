@@ -8,7 +8,7 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
-import android.util.Log
+import io.github.gcbond.openhc.settings.AppLog
 import androidx.core.app.NotificationChannelCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -69,7 +69,7 @@ class WirelessService : Service() {
             lastNotification = content
             true
         } catch (e: RuntimeException) {
-            Log.e(TAG, "进不了前台", e)
+            AppLog.e(TAG, "进不了前台", e)
             controller.onServiceStartFailed("${e.javaClass.simpleName}：${e.message}")
             leaving = true
             stopSelf(lastStartId)
@@ -92,7 +92,7 @@ class WirelessService : Service() {
             try {
                 NotificationManagerCompat.from(this).notify(NOTIFICATION_ID, build(content))
             } catch (e: SecurityException) {
-                Log.w(TAG, "更新通知失败：${e.message}")
+                AppLog.w(TAG, "更新通知失败：${e.message}")
             }
         }
     }

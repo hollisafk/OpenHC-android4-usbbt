@@ -8,7 +8,7 @@ import android.hardware.usb.UsbManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
-import android.util.Log
+import io.github.gcbond.openhc.settings.AppLog
 import androidx.core.content.edit
 import androidx.core.net.toUri
 import io.github.gcbond.openhc.MainActivity
@@ -47,9 +47,9 @@ internal object BootStart {
         }
         try {
             context.packageManager.setComponentEnabledSetting(receiver(context), state, PackageManager.DONT_KILL_APP)
-            Log.i(TAG, "开机自动打开：${if (enabled) "开" else "关"}")
+            AppLog.i(TAG, "开机自动打开：${if (enabled) "开" else "关"}")
         } catch (e: RuntimeException) {
-            Log.e(TAG, "切换开机广播接收器失败", e)
+            AppLog.e(TAG, "切换开机广播接收器失败", e)
         }
     }
 
@@ -73,7 +73,7 @@ internal object BootStart {
 
     fun setSilent(context: Context, silent: Boolean) {
         prefs(context).edit { putBoolean(KEY_SILENT, silent) }
-        Log.i(TAG, "开机静默连接：${if (silent) "开" else "关"}")
+        AppLog.i(TAG, "开机静默连接：${if (silent) "开" else "关"}")
     }
 
     /** 开机静默连接真的起作用：开机自动打开也开着（开机广播接收器启用着）。 */

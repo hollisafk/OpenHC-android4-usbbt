@@ -26,6 +26,24 @@ interface NtbPort {
     fun send(buffer: ByteArray, length: Int, timeoutMs: Int): Boolean
 }
 
+/**
+ * 能说清「上一次读为什么失败」的 [NtbPort]（可选）。
+ *
+ * `bulkTransfer` 失败只回 -1，超时和设备没了长得一样；实现方在这里留一句人话，数据面把它写进诊断日志。
+ */
+interface NtbPortError {
+    /** 上一次读失败的原因；没有失败时为 null。 */
+    val lastError: String?
+
+    /**
+     * 把 USB 接口重新抢回来。链路还在、但接口被别的进程抢走时（车机上装了系统级投屏应用时会这样）调用。
+     *
+     * 返回 true 表示已经重新拿到接口，可以接着收发；false 表示抢不回来（设备没了、或被更强势的进程占着）。
+     * 默认返回 false：不能自愈的实现就照旧当链路断了。
+     */
+    fun reclaim(): Boolean = false
+}
+
 /** TUN 那一头：一次读写一个 IP 包。 */
 interface PacketTunnel {
     /**
@@ -78,6 +96,12 @@ class NcmDataPath(
         /** 手机在找别的车机地址：多半是它按另一条 carInfo（例如车机自带的投屏应用发的）在找车机。 */
         ARP_FOR_OTHER_ADDRESS,
         FIRST_MALFORMED_NTB,
+
+        /** 第一次 USB 读失败（bulk-IN 拿不到数据）；[Listener.onMilestone] 的 detail 里带原因。 */
+        FIRST_USB_READ_ERROR,
+
+        /** USB 接口被别的进程抢走后重新抢回来了（车机上常是系统级投屏应用在抢）。 */
+        USB_INTERFACE_RECLAIMED,
     }
 
     interface Listener {
@@ -100,6 +124,21 @@ class NcmDataPath(
         val errorBackoffMs: Long = 20,
         /** 连续出错多少次算链路断开。 */
         val maxConsecutiveErrors: Int = 25,
+        /**
+         * 刚开链路这段时间（毫秒）里 USB 读失败不算断链。
+         *
+         * 手机切进 NCM 后，网卡的数据口要先被 SET_INTERFACE 切到备用设置、端点状态才就绪；
+         * 在这之前 bulk-IN 会一直立刻返回 -1。按 25 次 × 20ms 算，0.5 秒就"连续出错 25 次"，
+         * 链路刚开就被误判成断了（实测日志里每次都是 0.58 秒后 LINK_LOST）。
+         */
+        val startupGraceMs: Long = 5_000,
+        /**
+         * 连续出错至少要持续这么久（毫秒）才判链路断开。
+         *
+         * 光看次数不够：有的安卓 4.4 车机上，`bulkTransfer` 在「这段时间没有数据」时也会立刻返回 -1
+         * （而不是等满超时），按 25 次 × 20ms 算 0.5 秒就凑满次数，链路刚开就被判死。
+         */
+        val minErrorDurationMs: Long = 1_500,
         /** [stop] 等线程退出的最长时间。 */
         val joinTimeoutMs: Long = 3000,
     )
@@ -118,7 +157,12 @@ class NcmDataPath(
         val droppedToPhone: Long,
         val usbReceiveErrors: Long,
         val usbSendFailures: Long,
-    )
+    ) {
+        companion object {
+            /** 全零快照（用户态协议栈模式没有数据面计数）。 */
+            val EMPTY = Stats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        }
+    }
 
     private val running = AtomicBoolean(false)
     private val started = AtomicBoolean(false)
@@ -227,12 +271,40 @@ class NcmDataPath(
         }
         val sink = Ntb16.DatagramSink { frame, offset, length -> handleFrame(frame, offset, length, output) }
         var consecutiveErrors = 0
+        var firstErrorAt = 0L
+        // 已经 reclaim 过几次。喵驾这类系统级应用会反复抢接口，一次抢不回来不等于链路死了，
+        // 但也不能无限重试（设备真拔了就白转）。
+        var reclaimAttempts = 0
+        val startedAt = System.currentTimeMillis()
         try {
             while (running.get()) {
                 val n = port.receive(buffer, timing.receiveTimeoutMs)
                 if (n < 0) {
                     usbReceiveErrors.incrementAndGet()
-                    if (++consecutiveErrors >= timing.maxConsecutiveErrors) {
+                    if (usbReceiveErrors.get() == 1L) {
+                        // 第一次读错就把现场记下来：设备拔了 / 接口被内核驱动抢回去 / 手机网卡还没起来，
+                        // 三种情况 bulkTransfer 都只回 -1，只能靠这里的细节区分。
+                        milestone(Milestone.FIRST_USB_READ_ERROR, (port as? NtbPortError)?.lastError ?: "")
+                    }
+                    val nowMs = System.currentTimeMillis()
+                    if (consecutiveErrors == 0) firstErrorAt = nowMs
+                    consecutiveErrors++
+                    // 两个条件都满足才算断链：出错次数够多，而且已经连续错了够久。
+                    // 只看次数会在 0.5 秒内就判死——手机网卡刚切过来、端点还没就绪时读会一直立刻返回 -1；
+                    // 只看时间又会让"偶尔一次失败"慢慢积累成断链。刚开链路那段还额外给一个宽限期。
+                    val inStartupGrace = nowMs - startedAt < timing.startupGraceMs
+                    val lastedLongEnough = nowMs - firstErrorAt >= timing.minErrorDurationMs
+                    if (!inStartupGrace && lastedLongEnough && consecutiveErrors >= timing.maxConsecutiveErrors) {
+                        // 断之前先试着把接口抢回来：车机上常有系统级投屏应用（系统 uid，能直接操作 usbfs）
+                        // 在我们收发期间把数据口抢走，表现就是读一直失败，但设备和权限都还在。
+                        val errorPort = port as? NtbPortError
+                        if (errorPort != null && reclaimAttempts < MAX_RECLAIM_ATTEMPTS && errorPort.reclaim()) {
+                            reclaimAttempts++
+                            milestone(Milestone.USB_INTERFACE_RECLAIMED, errorPort.lastError ?: "")
+                            consecutiveErrors = 0
+                            firstErrorAt = 0L
+                            continue
+                        }
                         linkDown(LinkDown.USB_LINK_LOST)
                         return
                     }
@@ -366,5 +438,14 @@ class NcmDataPath(
 
         /** 收方向线程自己发出的帧（ARP 应答）的上限。 */
         private const val MAX_REPLY_FRAME = Ethernet.HEADER_LENGTH + Arp.LENGTH
+
+        /**
+         * 一次连接里最多 reclaim 几次。
+         *
+         * 喵驾这类系统级应用（系统 uid，不经 USB 授权直接操作 usbfs）会反复抢 NCM 数据口，
+         * 抢的时候如果传输正在进行，端点会留在 HALT。实测（2026-12-02）每次 reclaim 都"成功"但读还是 0ms -1，
+         * 根因是没清 HALT；清掉之后应该能真正恢复。留 5 次余量：真被反复抢也够撑到用户察觉。
+         */
+        private const val MAX_RECLAIM_ATTEMPTS = 5
     }
 }

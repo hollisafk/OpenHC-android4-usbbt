@@ -400,6 +400,8 @@ class AudioFocusPolicyTest {
     fun theVoiceAssistantDucksMediaUntilIdleOrExpiry() {
         val policy = AudioFocusPolicy(systemDucks = true)
         policy.granted(policy.phoneRequested(media, 0), 0)
+        // 助手的声音另有单独一路（分流的手机会这样）：这时压低媒体才是给它让位。
+        policy.granted(policy.soundStarted(AudioUsage.ASSISTANT, 900), 900)
         assertEquals(listOf<Command>(Command.Volume(media, Level.DUCKED)), policy.assistantStateChanged(true, 1_000))
         assertEquals(listOf<Command>(Command.Volume(media, Level.NORMAL)), policy.assistantStateChanged(false, 5_000))
         policy.assistantStateChanged(true, 6_000)
@@ -410,5 +412,42 @@ class AudioFocusPolicyTest {
         policy.assistantStateChanged(true, 40_000)
         policy.callStateChanged(AudioFocusPolicy.CallPhase.RINGING, 40_100)
         assertEquals(emptyList(), policy.assistantStateChanged(false, 40_200).filterIsInstance<Command.Volume>(), "通话中仍静音")
+    }
+
+    /**
+     * 不分流的手机（鸿蒙 4.2 的 Mate 40 实测）把助手的声音混在媒体那一路里：这时绝不能压低媒体，
+     * 否则等于把助手自己压到三成，听起来就是「小艺声音很小」。真机日志：
+     * `手机语音助手状态：在用` → `音频焦点：媒体音量：压低` → 小艺的声音在「媒体（源 1512）」那一路。
+     */
+    @Test
+    fun theVoiceAssistantDoesNotDuckMediaWhenItSharesTheMediaBus() {
+        val policy = AudioFocusPolicy(systemDucks = true)
+        policy.granted(policy.phoneRequested(media, 0), 0)
+        assertEquals(emptyList(), policy.assistantStateChanged(true, 1_000), "没有单独一路，不压媒体")
+        assertEquals(emptyList(), policy.assistantStateChanged(false, 5_000))
+    }
+
+    /** 语音助手状态往往比声音早到：等助手那一路真的出声，才补上压低。 */
+    @Test
+    fun mediaIsDuckedOnceTheAssistantGetsItsOwnBus() {
+        val policy = AudioFocusPolicy(systemDucks = true)
+        policy.granted(policy.phoneRequested(media, 0), 0)
+        assertEquals(emptyList(), policy.assistantStateChanged(true, 1_000), "先报状态、声音还没到：不压")
+        val commands = policy.granted(policy.soundStarted(AudioUsage.ASSISTANT, 1_200), 1_200)
+        assertTrue(
+            Command.Volume(media, Level.DUCKED) in commands,
+            "助手那一路出声了，这时才压媒体给它让位：$commands",
+        )
+    }
+
+    /** 换了手机（重新连接）要重新判断：上一台有单独一路，不代表这一台也有。 */
+    @Test
+    fun aNewSessionForgetsThatTheAssistantHadItsOwnBus() {
+        val policy = AudioFocusPolicy(systemDucks = true)
+        policy.granted(policy.phoneRequested(media, 0), 0)
+        policy.granted(policy.soundStarted(AudioUsage.ASSISTANT, 900), 900)
+        policy.releaseAll()
+        policy.granted(policy.phoneRequested(media, 10_000), 10_000)
+        assertEquals(emptyList(), policy.assistantStateChanged(true, 11_000), "新会话里助手没有单独一路，不压媒体")
     }
 }

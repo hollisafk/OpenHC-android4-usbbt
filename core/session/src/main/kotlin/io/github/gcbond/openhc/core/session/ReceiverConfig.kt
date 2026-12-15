@@ -120,6 +120,7 @@ class ReceiverConfig(
         ),
         speaker = audio?.let { DmsdpConfig.Speaker(it.transport, it.codec, it.multiBus, it.aacPhones, it.udpPhones) },
         mic = mic?.let { DmsdpConfig.Mic(it.profile) },
+        virtualModem = if (mic != null) DmsdpConfig.VirtualModem() else null,
         phoneVersion = phoneVersion,
     )
 

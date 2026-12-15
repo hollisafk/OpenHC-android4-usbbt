@@ -8,7 +8,7 @@ import android.os.Binder
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.system.OsConstants
-import android.util.Log
+import io.github.gcbond.openhc.platform.compat.DiagLog
 import java.net.Inet4Address
 
 /**
@@ -42,7 +42,7 @@ class WiredVpnService : VpnService() {
         if (intent?.action == ACTION_LOCAL_BIND) localBinder else super.onBind(intent)
 
     override fun onRevoke() {
-        Log.i(TAG, "VPN 授权被撤销")
+        DiagLog.i(TAG, "VPN 授权被撤销")
         revokeListener?.invoke()
         super.onRevoke()
     }

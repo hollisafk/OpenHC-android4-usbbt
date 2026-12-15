@@ -15,6 +15,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
 import io.github.gcbond.openhc.core.nearby.WifiChannels
+import io.github.gcbond.openhc.platform.compat.PlatformCompat
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
 import java.net.Inet4Address
@@ -411,7 +412,7 @@ class WifiDirectGroupOwner(
         val m = manager
         val ch = channel
         if (m == null || ch == null) {
-            thread.quitSafely()
+            PlatformCompat.quitThread(thread)
             return
         }
         log("拆掉直连组")
@@ -427,7 +428,7 @@ class WifiDirectGroupOwner(
                     // 关不掉也无妨：进程退出时系统会清掉。
                 }
             }
-            thread.quitSafely()
+            PlatformCompat.quitThread(thread)
         }
         // 拆完组再把指定过的信道设回不限制（没指定过就直接收尾）。
         var removed = false

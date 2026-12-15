@@ -3,7 +3,7 @@ package io.github.gcbond.openhc.input
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
-import android.util.Log
+import io.github.gcbond.openhc.settings.AppLog
 import android.view.KeyEvent
 import io.github.gcbond.openhc.core.hisight.HiSightInput
 import io.github.gcbond.openhc.core.session.SessionAction
@@ -48,13 +48,13 @@ object MediaKeys {
             if (target.retired) return@post
             appContext = app
             this.target?.takeIf { it !== target }?.let {
-                Log.w(TAG, "上一个连接（${it.label}）没报结束，按已结束处理")
+                AppLog.w(TAG, "上一个连接（${it.label}）没报结束，按已结束处理")
                 forwarder.ready = false
             }
             this.target = target
             target.keysReady = true
             forwarder.ready = true
-            Log.i(TAG, "按键已就绪（${target.label}）：方向盘、媒体键转给手机；替手机拿着媒体焦点：${yesNo(target.mediaFocus)}")
+            AppLog.i(TAG, "按键已就绪（${target.label}）：方向盘、媒体键转给手机；替手机拿着媒体焦点：${yesNo(target.mediaFocus)}")
             updateSession("按键就绪")
         }
     }
@@ -68,7 +68,7 @@ object MediaKeys {
             if (this.target !== target) return@post
             this.target = null
             forwarder.ready = false
-            Log.i(TAG, "按键停用（${target.label}）：连接结束，媒体键交还车机")
+            AppLog.i(TAG, "按键停用（${target.label}）：连接结束，媒体键交还车机")
             updateSession("连接结束")
         }
     }
@@ -79,7 +79,7 @@ object MediaKeys {
             if (target.retired || target.mediaFocus == held) return@post
             target.mediaFocus = held
             if (this.target !== target) return@post
-            Log.i(TAG, "替手机拿着媒体焦点：${yesNo(held)}（${target.label}）")
+            AppLog.i(TAG, "替手机拿着媒体焦点：${yesNo(held)}（${target.label}）")
             updateSession(if (held) "拿到媒体焦点" else "媒体焦点放掉了")
         }
     }
@@ -87,9 +87,9 @@ object MediaKeys {
     /** 投屏参数协商完了（任意线程）：记一行这次能不能转键。 */
     fun negotiated(target: Target, declared: Boolean, keyInput: Boolean) {
         when {
-            !declared -> Log.i(TAG, "（${target.label}）设置里关了方向盘切歌，这次没声明按键")
-            keyInput -> Log.i(TAG, "（${target.label}）手机选回了按键事件，手机接受 PLAY 后开始转键")
-            else -> Log.w(TAG, "（${target.label}）手机没选回按键事件或没给回控端口：这次方向盘切歌不可用，投屏照常")
+            !declared -> AppLog.i(TAG, "（${target.label}）设置里关了方向盘切歌，这次没声明按键")
+            keyInput -> AppLog.i(TAG, "（${target.label}）手机选回了按键事件，手机接受 PLAY 后开始转键")
+            else -> AppLog.w(TAG, "（${target.label}）手机没选回按键事件或没给回控端口：这次方向盘切歌不可用，投屏照常")
         }
     }
 
@@ -103,16 +103,16 @@ object MediaKeys {
             val outputs = send(key)
             val bytes = outputs.sumOf { (it as? SessionAction.Write)?.bytes?.size ?: 0 }
             if (bytes > 0) {
-                Log.i(TAG, "（$label）回控连接写出按键包：$what，$bytes 字节")
+                AppLog.i(TAG, "（$label）回控连接写出按键包：$what，$bytes 字节")
             } else {
-                Log.w(TAG, "（$label）$what 没发出：回控连接还没就绪或会话已结束")
+                AppLog.w(TAG, "（$label）$what 没发出：回控连接还没就绪或会话已结束")
             }
             outputs
         } catch (e: IllegalArgumentException) {
-            Log.w(TAG, "（$label）$what 没发出：${e.message}")
+            AppLog.w(TAG, "（$label）$what 没发出：${e.message}")
             emptyList()
         } catch (e: IllegalStateException) {
-            Log.w(TAG, "（$label）$what 没发出：${e.message}")
+            AppLog.w(TAG, "（$label）$what 没发出：${e.message}")
             emptyList()
         }
     }
@@ -136,7 +136,7 @@ object MediaKeys {
         }
         val result = forwarder.onKey(event.keyCode, down, event.repeatCount, event.eventTime)
         if (event.repeatCount == 0) {
-            Log.i(
+            AppLog.i(
                 TAG,
                 "收到 ${MediaKeyForwarder.label(event.keyCode)} ${if (down) "按下" else "抬起"}，来自${source.label}：" +
                     "${result.note}${if (result.handled) "" else "（不吃掉）"}",
@@ -150,7 +150,7 @@ object MediaKeys {
         if (result.keys.isEmpty()) return
         val current = target ?: return
         for (key in result.keys) {
-            Log.i(
+            AppLog.i(
                 TAG,
                 "发给手机（${current.label}）：${if (key.action == HiSightInput.Key.Action.DOWN) "按下" else "抬起"} " +
                     MediaKeyForwarder.label(key.keyCode),
@@ -168,20 +168,20 @@ object MediaKeys {
             val context = appContext ?: return
             // MediaSession 是 API 21 才有；安卓 4.1～4.4 上不建会话（方向盘键只在投屏页前台时转给手机）。
             if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.LOLLIPOP) {
-                Log.i(TAG, "安卓 5.0 以前没有媒体会话，方向盘键只在投屏页前台时转给手机")
+                AppLog.i(TAG, "安卓 5.0 以前没有媒体会话，方向盘键只在投屏页前台时转给手机")
                 return
             }
             session = try {
                 MediaKeySession(context, SESSION_TAG, SessionListener)
             } catch (e: RuntimeException) {
-                Log.w(TAG, "建媒体按钮会话失败（${e.javaClass.simpleName}：${e.message}），只能在投屏页前台时转键")
+                AppLog.w(TAG, "建媒体按钮会话失败（${e.javaClass.simpleName}：${e.message}），只能在投屏页前台时转键")
                 null
             }
-            if (session != null) Log.i(TAG, "建媒体按钮会话（$why）：不在前台时按方向盘也转给手机")
+            if (session != null) AppLog.i(TAG, "建媒体按钮会话（$why）：不在前台时按方向盘也转给手机")
         } else if (!want && open != null) {
             open.close()
             session = null
-            Log.i(TAG, "关媒体按钮会话（$why）：不在前台时方向盘键交还车机")
+            AppLog.i(TAG, "关媒体按钮会话（$why）：不在前台时方向盘键交还车机")
         }
     }
 
@@ -190,7 +190,7 @@ object MediaKeys {
 
         override fun onCommand(command: MediaKeyForwarder.Command) {
             val result = forwarder.onCommand(command)
-            Log.i(TAG, "收到播放控制命令 ${MediaKeyForwarder.label(command.keyCode)}，来自媒体会话：${result.note}")
+            AppLog.i(TAG, "收到播放控制命令 ${MediaKeyForwarder.label(command.keyCode)}，来自媒体会话：${result.note}")
             deliver(result)
         }
     }

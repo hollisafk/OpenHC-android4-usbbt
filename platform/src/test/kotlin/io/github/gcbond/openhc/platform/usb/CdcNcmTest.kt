@@ -111,4 +111,43 @@ class CdcNcmTest {
         assertFailsWith<IllegalArgumentException> { WiredTimeouts(phoneWaitMs = -1) }
         WiredTimeouts(phoneWaitMs = 0, permissionGraceMs = 0)
     }
+
+    @Test
+    fun networkPermissionWaitsLongEnoughToCloseTheAppThatStoleFocus() {
+        // 车机上插线常被别的应用抢到前台，用户要先关掉它再切回 OpenHC。原来只等 30 秒，实测不够：
+        // 超时后因为已经发过 carInfo，用户被迫拔线重插。至少要给到 90 秒。
+        val timeouts = WiredTimeouts()
+        assertTrue(
+            timeouts.usbNetworkPermissionMs >= 90_000,
+            "USB 网卡授权等待 ${timeouts.usbNetworkPermissionMs}ms，太短",
+        )
+        // 第一段（普通状态手机）本来就有 60 秒，别被改小了。
+        assertTrue(timeouts.phonePermissionMs >= 60_000)
+    }
+
+    @Test
+    fun resumePortMarksTakeoverAndDefaultsToZero() {
+        // 默认不接管：正常从头开始，靠 carInfo 让手机切网卡。
+        assertEquals(0, WiredSessionConfig(carInfo = ByteArray(91), carAddress = carAddress()).resumePort)
+        // 传入端口就是接管：进程被杀后重启，靠它复用手机认得的端口。
+        assertEquals(
+            45678,
+            WiredSessionConfig(carInfo = ByteArray(91), carAddress = carAddress(), resumePort = 45678).resumePort,
+        )
+    }
+
+    private fun carAddress() = InetAddress.getByAddress(byteArrayOf(192.toByte(), 168.toByte(), 66.toByte(), 150.toByte())) as Inet4Address
+
+    @Test
+    fun permissionRetryOnlyAppliesToTheSecondStage() {
+        // 第二段（已切成 USB 网卡、carInfo 已发）：授权被拒/超时要能原地重试，否则用户被迫拔线。
+        assertTrue(PermissionRetryPolicy.shouldRetry(UsbStage.USB_NETWORK, carInfoSent = true, retried = 0))
+        assertTrue(PermissionRetryPolicy.shouldRetry(UsbStage.USB_NETWORK, carInfoSent = true, retried = 1))
+        // 重试次数用完就停，不能无限弹框。
+        assertFalse(PermissionRetryPolicy.shouldRetry(UsbStage.USB_NETWORK, carInfoSent = true, retried = 2))
+        // 第一段失败时手机还在普通状态，结束会话不会要求拔线，不重试（免得反复弹框烦人）。
+        assertFalse(PermissionRetryPolicy.shouldRetry(UsbStage.PHONE, carInfoSent = false, retried = 0))
+        // 没发过 carInfo 就没有拔线问题，不必重试。
+        assertFalse(PermissionRetryPolicy.shouldRetry(UsbStage.USB_NETWORK, carInfoSent = false, retried = 0))
+    }
 }

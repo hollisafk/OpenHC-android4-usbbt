@@ -86,6 +86,33 @@ class MicParameters(
 
     companion object {
         const val CHUNKS_PER_SECOND = 50
+
+        /**
+         * `SampleRate=..;Format=..;ChannelNum=..;Codec=..`（分号或逗号分隔、名字不分大小写）。
+         * **`Codec` 用 [MicCodec.paraValue]：0=AAC、1=PCM**（与车机 OPTIONS 头的 `compressedFlag` 不是一套）。
+         * 缺采样率按 48000、缺声道按 2、缺位深按 16；缺编码号时按比特率推断（不超过 520000 用 PCM，否则 AAC）。
+         * 只支持 16 位、1～2 声道、8000～48000Hz，其他返回 null。
+         */
+        fun parse(sessionId: String, text: String): MicParameters? {
+            val values = HashMap<String, String>()
+            for (part in text.split(';', ',')) {
+                val eq = part.indexOf('=')
+                if (eq > 0) values[part.substring(0, eq).trim().lowercase()] = part.substring(eq + 1).trim()
+            }
+            fun number(name: String): Int? = values[name]?.toIntOrNull()
+            val sampleRate = number("samplerate") ?: 48_000
+            val channels = number("channelnum") ?: 2
+            val bits = number("format") ?: 16
+            if (sampleRate !in 8_000..48_000 || channels !in 1..2 || bits != 16) return null
+            val codec = if (values.containsKey("codec")) {
+                MicCodec.fromPara(number("codec") ?: return null) ?: return null
+            } else if (sampleRate.toLong() * channels * bits <= 520_000) {
+                MicCodec.PCM
+            } else {
+                MicCodec.AAC
+            }
+            return MicParameters(sessionId, sampleRate, channels, bits, codec, text.take(200))
+        }
     }
 }
 

@@ -42,6 +42,12 @@ enum class SessionChannel(val label: String) {
 
     /** 麦克风数据 TCP：手机连车机为麦克风 SETUP 开的端口；车机往上写声音。 */
     MIC("麦克风数据连接"),
+
+    /** 虚拟 Modem 扬声器数据 TCP：通话下行（手机 → 车机），手机连车机为虚拟 Modem SETUP 开的端口。 */
+    VIRMODEM_SPEAKER("通话下行连接"),
+
+    /** 虚拟 Modem 麦克风数据 TCP：通话上行（车机 → 手机）。 */
+    VIRMODEM_MIC("通话上行连接"),
 }
 
 /** 出事件或出错的那一层。 */
@@ -119,6 +125,19 @@ sealed class SessionAction : SessionOutput {
     /** 经 UDP socket [id] 发一个数据报（已是完整的线上字节）。 */
     class SendDatagram(override val id: Int, val bytes: ByteArray) : SessionAction() {
         override fun toString() = "SendDatagram($id, ${bytes.size} 字节)"
+    }
+
+    /**
+     * 经没 connect 的 UDP socket [id] 往 [host]:[port] 发一个数据报（通话上行：socket 是 bind 出来的监听口，
+     * 目标地址由手机的 SETUP 给出，逐包指定）。
+     */
+    class SendDatagramTo(
+        override val id: Int,
+        val host: String,
+        val port: Int,
+        val bytes: ByteArray,
+    ) : SessionAction() {
+        override fun toString() = "SendDatagramTo($id, $host:$port, ${bytes.size} 字节)"
     }
 }
 

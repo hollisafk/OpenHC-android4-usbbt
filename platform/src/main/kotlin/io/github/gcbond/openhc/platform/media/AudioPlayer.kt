@@ -6,6 +6,7 @@ import android.media.MediaCodec
 import android.media.MediaFormat
 import android.os.Build
 import android.os.Process
+import io.github.gcbond.openhc.platform.compat.DiagLog
 import java.io.Closeable
 import java.nio.ByteBuffer
 
@@ -393,6 +394,16 @@ class AudioPlayer(
         val left = (framesWritten - head) and UINT32
         if (left > trackRate.toLong() * LOW_WATER_MILLIS / 1000) return
         t.pause()
+        // 暂停后把音轨里还没播的残量丢掉：不丢的话，重新开始放时这块旧数据会被再送一遍，
+        // 表现就是「同一句话重复好几遍」（实机踩到，微信语音通话尤其明显——它的数据断断续续，
+        // 通话那一路的低延迟音轨又只有 100ms 左右缓冲，一次通话能放空好几次）。
+        try {
+            t.flush()
+        } catch (e: Exception) {
+            // 音轨刚好在释放：忽略。
+        }
+        // flush 之后播放头归零，之后按 framesWritten 算积压要跟着重来。
+        framesWritten = 0
         playing = false
         queue.onStarved()
         emit(Event.Starved(queue.starvations))
@@ -419,7 +430,7 @@ class AudioPlayer(
             decoderDiagnostics++
             val head = StringBuilder()
             for (i in 0 until minOf(24, unit.size)) head.append(String.format("%02x", unit[i]))
-            android.util.Log.i(
+            DiagLog.i(
                 "OpenHC-AacFrame",
                 "[$usage] AAC 帧 #$decoderDiagnostics：整包 ${unit.size} 字节，" +
                     "ADTS=${if (adts != null) "在偏移 ${found!!.second}、头 ${adts.headerLength} 字节、帧长 ${adts.frameLength}、采样率 ${adts.sampleRate}、声道 ${adts.channelConfig}" else "没认出来"}，" +

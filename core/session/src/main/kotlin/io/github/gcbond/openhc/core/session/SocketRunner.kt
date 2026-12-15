@@ -289,6 +289,7 @@ class SocketRunner(
                 is SessionAction.OpenUdp -> openUdp(output)
                 is SessionAction.BindUdp -> bindUdp(output)
                 is SessionAction.SendDatagram -> sendDatagram(output)
+                is SessionAction.SendDatagramTo -> sendDatagramTo(output)
                 is SessionEvent -> deliver(output)
             }
         }
@@ -396,6 +397,19 @@ class SocketRunner(
         thread.start()
         val port = socket.localPort
         immediate.add { session.onListening(action.id, port, now()) }
+    }
+
+    private fun sendDatagramTo(action: SessionAction.SendDatagramTo) {
+        val udp = lookup(action.id) as? UdpResource ?: return
+        try {
+            val address = InetSocketAddress(InetAddress.getByName(action.host), action.port)
+            udp.socket.send(DatagramPacket(action.bytes, action.bytes.size, address))
+        } catch (e: IOException) {
+            if (!udp.closed.get()) {
+                val message = "发 UDP 数据报（${action.host}:${action.port}）失败：${describe(e)}"
+                immediate.add { session.onIoError(action.id, message, now()) }
+            }
+        }
     }
 
     private fun sendDatagram(action: SessionAction.SendDatagram) {

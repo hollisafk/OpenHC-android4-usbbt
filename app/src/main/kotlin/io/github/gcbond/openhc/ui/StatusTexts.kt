@@ -11,6 +11,8 @@ import io.github.gcbond.openhc.core.auth.AuthFailure
 import io.github.gcbond.openhc.core.hisight.HiSightEndReason
 import io.github.gcbond.openhc.core.session.EndReason
 import io.github.gcbond.openhc.platform.usb.WiredEndReason
+import io.github.gcbond.openhc.settings.WiredNetworkMode
+import io.github.gcbond.openhc.settings.WiredNetworkPreferences
 
 // 连接状态 → 界面文字。
 //
@@ -84,7 +86,14 @@ private fun stepHint(step: Step): Int = when (step) {
 internal fun noticeText(context: Context, notice: Notice): String = when (notice) {
     Notice.IdentityMissing -> context.getString(R.string.notice_identity_missing)
     is Notice.IdentityInvalid -> context.getString(R.string.notice_identity_invalid, notice.reason)
-    Notice.VpnConsentRequired -> context.getString(R.string.notice_vpn_required)
+    // 「总是 TUN」档下 VPN 授权是必须的，不能再提示「可选 / 也可以改用协议栈」。
+    Notice.VpnConsentRequired -> context.getString(
+        if (WiredNetworkPreferences(context).mode == WiredNetworkMode.TUN) {
+            R.string.notice_vpn_required_tun_mode
+        } else {
+            R.string.notice_vpn_required
+        },
+    )
     is Notice.VpnUnavailable -> context.getString(R.string.notice_vpn_unavailable, notice.reason)
     is Notice.TrustStoreCorrupt -> context.getString(R.string.notice_trust_corrupt, notice.reason)
     is Notice.TrustStoreUnavailable -> context.getString(R.string.notice_trust_unavailable, notice.reason)

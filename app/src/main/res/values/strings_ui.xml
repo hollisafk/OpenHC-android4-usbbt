@@ -3,10 +3,10 @@
     <!-- 首页：一张「连接手机」卡片（两种连法 + 开始连接），页脚是当前模式和版本 -->
     <string name="home_connect_start">开始连接</string>
     <!-- 「开始连接」左边的一键回连：不弹选手机，直接拨上次连成功的那台（和设置页「让车机连这台手机」同一套动作） -->
-    <string name="home_quick_connect">快速连接</string>
-    <string name="home_quick_connect_note">快速连接：车机直接去连上次那台手机（%1$s），不用扫码、手机也不会弹「发现车机」。</string>
-    <string name="home_quick_connect_none">快速连接还没有可连的手机：会先出二维码，用手机扫一次就连上了，之后能一键回连。</string>
-    <string name="home_quick_connect_toast">车机正在连 %1$s…连不上就用手机扫车机上的二维码。</string>
+    <string name="home_quick_connect">快速回连</string>
+    <string name="home_quick_connect_note">快速回连：直接连上次那台手机（%1$s），不用扫码。</string>
+    <string name="home_quick_connect_none">快速回连还没有可连的手机：先用「开始连接」扫码连一次，之后就能一键回连。</string>
+    <string name="home_quick_connect_toast">车机正在连 %1$s…</string>
     <!-- 读不到手机蓝牙名时，界面上用打码的地址代替（车主能对上是哪台，又不把完整地址摆在屏幕上） -->
     <string name="phone_label_unknown">蓝牙地址 %1$s</string>
     <string name="home_connect_or_cable">也可以直接插数据线，插上就走有线。</string>
@@ -29,6 +29,9 @@
     <string name="home_mode_both">无线 + 有线</string>
     <string name="home_mode_wired_only">只用数据线</string>
     <string name="home_mode_connect_on_bt">自动连接手机</string>
+    <string name="home_mode_auto_client">自动连接：车机客户端模式</string>
+    <string name="home_mode_auto_beacon">自动连接：BLE 广播</string>
+    <string name="home_mode_auto_auto">自动连接：自动</string>
 
     <!-- 设置页：分组名与分段选择里的短选项 -->
     <string name="settings_group_picture">画面</string>
@@ -46,6 +49,8 @@
     <string name="settings_clarity_highest_short">最高</string>
     <string name="settings_bt_value_missing">未取到</string>
     <string name="settings_group_diagnostic">诊断</string>
+    <string name="settings_log_enabled">记录连接日志</string>
+    <string name="settings_log_enabled_hint">关掉后一行都不记（连系统日志也不打），投屏时最省性能；连不上、没声音时再打开，重现一次就能拿到现场</string>
     <string name="settings_log_open">查看连接日志</string>
     <string name="settings_log_summary">连不上、没声音、中途断开时，把这份日志发出来就能定位</string>
     <string name="settings_log_export">导出日志</string>
@@ -58,7 +63,7 @@
     <string name="settings_log_volume_sdcard">外置 SD 卡</string>
     <string name="settings_log_volume_usb">U 盘</string>
     <string name="settings_log_clear">清空日志</string>
-    <string name="settings_log_clear_summary">日志一直自动记，超过 512 KB 会自动裁掉前面一半。想现在清掉、从头记一次时点这个</string>
+    <string name="settings_log_clear_summary">日志开着时自动记，超过 512 KB 会自动裁掉前面一半。想现在清掉、从头记一次时点这个</string>
     <string name="settings_log_cleared">日志已清空（清掉 %1$d KB），之后会重新开始记</string>
     <string name="settings_log_clear_empty">日志本来就是空的</string>
     <string name="settings_log_path">日志位置：%1$s</string>

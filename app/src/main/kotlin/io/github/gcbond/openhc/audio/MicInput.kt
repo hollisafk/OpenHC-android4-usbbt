@@ -3,7 +3,7 @@ package io.github.gcbond.openhc.audio
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
-import android.util.Log
+import io.github.gcbond.openhc.settings.AppLog
 import androidx.core.content.ContextCompat
 import io.github.gcbond.openhc.core.dmsdp.audio.MicCodec
 import io.github.gcbond.openhc.core.dmsdp.audio.MicEvent
@@ -57,7 +57,7 @@ internal class MicInput(context: Context, private val attemptId: Int) : MicStrea
     }
 
     override fun onMicEvent(event: MicEvent) {
-        Log.i(TAG, "[$attemptId] $event")
+        AppLog.i(TAG, "[$attemptId] $event")
         when (event) {
             is MicEvent.Started -> post { start(event.parameters) }
             is MicEvent.ParametersChanged -> post { if (capture != null) start(event.parameters) }
@@ -72,7 +72,7 @@ internal class MicInput(context: Context, private val attemptId: Int) : MicStrea
         closed = true
         post { stop("连接结束") }
         worker.shutdown()
-        if (!worker.awaitTermination(CLOSE_WAIT_MILLIS, TimeUnit.MILLISECONDS)) Log.w(TAG, "[$attemptId] 麦克风线程没有按时退出")
+        if (!worker.awaitTermination(CLOSE_WAIT_MILLIS, TimeUnit.MILLISECONDS)) AppLog.w(TAG, "[$attemptId] 麦克风线程没有按时退出")
     }
 
     private fun post(task: () -> Unit) {
@@ -81,7 +81,7 @@ internal class MicInput(context: Context, private val attemptId: Int) : MicStrea
                 try {
                     task()
                 } catch (e: RuntimeException) {
-                    Log.w(TAG, "[$attemptId] 麦克风处理出错：${e.javaClass.simpleName}：${e.message}")
+                    AppLog.w(TAG, "[$attemptId] 麦克风处理出错：${e.javaClass.simpleName}：${e.message}")
                 }
             }
         } catch (e: java.util.concurrent.RejectedExecutionException) {
@@ -93,13 +93,13 @@ internal class MicInput(context: Context, private val attemptId: Int) : MicStrea
         stop(null)
         if (closed) return
         if (!MicPermission.granted(app)) {
-            Log.w(TAG, "[$attemptId] 没有录音权限，车机麦克风不开（手机那头会听不到）")
+            AppLog.w(TAG, "[$attemptId] 没有录音权限，车机麦克风不开（手机那头会听不到）")
             return
         }
         val format = try {
             MicCapture.Format(parameters.sampleRate, parameters.channels)
         } catch (e: IllegalArgumentException) {
-            Log.w(TAG, "[$attemptId] 手机要的麦克风格式开不了：${e.message}")
+            AppLog.w(TAG, "[$attemptId] 手机要的麦克风格式开不了：${e.message}")
             return
         }
         val sink: MicCapture.Sink = when (parameters.codec) {
@@ -108,15 +108,15 @@ internal class MicInput(context: Context, private val attemptId: Int) : MicStrea
                 val created = try {
                     MicAacEncoder(parameters.sampleRate, parameters.channels) { frame -> send(frame) }
                 } catch (e: Exception) {
-                    Log.w(TAG, "[$attemptId] 建不了 AAC 编码器（${e.javaClass.simpleName}：${e.message}），车机麦克风不开")
+                    AppLog.w(TAG, "[$attemptId] 建不了 AAC 编码器（${e.javaClass.simpleName}：${e.message}），车机麦克风不开")
                     return
                 }
                 encoder = created
-                Log.i(TAG, "[$attemptId] 手机要 AAC，建编码器：$created")
+                AppLog.i(TAG, "[$attemptId] 手机要 AAC，建编码器：$created")
                 MicCapture.Sink { data, length -> created.encode(data, length) }
             }
         }
-        val created = MicCapture(format, sink) { event -> Log.i(TAG, "[$attemptId] $event") }
+        val created = MicCapture(format, sink) { event -> AppLog.i(TAG, "[$attemptId] $event") }
         if (!created.start()) {
             encoder?.close()
             encoder = null
@@ -124,7 +124,7 @@ internal class MicInput(context: Context, private val attemptId: Int) : MicStrea
         }
         capture = created
         current = parameters
-        Log.i(TAG, "[$attemptId] 开始采集：$format，交 ${parameters.codec.label}")
+        AppLog.i(TAG, "[$attemptId] 开始采集：$format，交 ${parameters.codec.label}")
     }
 
     private fun stop(why: String?) {
@@ -133,12 +133,12 @@ internal class MicInput(context: Context, private val attemptId: Int) : MicStrea
         // 先停采集（等采集线程退出），再关编码器：编码只在采集线程上调用。
         running.close()
         encoder?.let {
-            Log.i(TAG, "[$attemptId] AAC 编码：送入 ${it.chunks} 块、丢 ${it.dropped} 块、交出 ${it.frames} 帧")
+            AppLog.i(TAG, "[$attemptId] AAC 编码：送入 ${it.chunks} 块、丢 ${it.dropped} 块、交出 ${it.frames} 帧")
             it.close()
         }
         encoder = null
         if (why != null) {
-            Log.i(TAG, "[$attemptId] 停止采集：$why；共交出 ${sent.get()} 块，协议线程忙丢掉 ${dropped.get()} 块（${current ?: ""}）")
+            AppLog.i(TAG, "[$attemptId] 停止采集：$why；共交出 ${sent.get()} 块，协议线程忙丢掉 ${dropped.get()} 块（${current ?: ""}）")
         }
         current = null
     }
@@ -147,13 +147,13 @@ internal class MicInput(context: Context, private val attemptId: Int) : MicStrea
     private fun send(bytes: ByteArray) {
         val target = submit ?: return
         if (inFlight.get() >= MAX_IN_FLIGHT) {
-            if (dropped.incrementAndGet() % DROP_LOG_EVERY == 1L) Log.w(TAG, "[$attemptId] 协议线程处理不过来，丢掉麦克风声音（累计 ${dropped.get()} 块）")
+            if (dropped.incrementAndGet() % DROP_LOG_EVERY == 1L) AppLog.w(TAG, "[$attemptId] 协议线程处理不过来，丢掉麦克风声音（累计 ${dropped.get()} 块）")
             return
         }
         inFlight.incrementAndGet()
         target(bytes) { inFlight.decrementAndGet() }
         val count = sent.incrementAndGet()
-        if (count % STATS_EVERY == 0L) Log.i(TAG, "[$attemptId] 已交出 $count 块麦克风声音（丢 ${dropped.get()}）")
+        if (count % STATS_EVERY == 0L) AppLog.i(TAG, "[$attemptId] 已交出 $count 块麦克风声音（丢 ${dropped.get()}）")
     }
 
     private companion object {

@@ -39,6 +39,7 @@ internal object Synthetic {
         name: String = "测试车机 Ünï",
         additionalServices: List<DmsdpConfig.Service> = emptyList(),
         speaker: DmsdpConfig.Speaker? = null,
+        virtualModem: DmsdpConfig.VirtualModem? = null,
         phoneVersion: String? = null,
     ) = DmsdpConfig(
         host = host(name),
@@ -48,6 +49,7 @@ internal object Synthetic {
         phoneIp = PHONE_IP,
         display = display,
         speaker = speaker,
+        virtualModem = virtualModem,
         additionalServices = additionalServices,
         phoneVersion = phoneVersion,
     )

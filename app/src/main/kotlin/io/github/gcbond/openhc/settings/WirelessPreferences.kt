@@ -21,16 +21,36 @@ class WirelessPreferences(context: Context) {
         set(value) = prefs.edit { putBoolean(KEY_WIRED_ONLY, value) }
 
     /**
-     * 自动连接手机（默认开；存储的键沿用旧名「蓝牙连上自动连接」）：手机和车机的经典蓝牙一连上（打电话、听歌用的那种连接），
-     * 或者打开本应用时（含开机自动打开），车机主动去拨用无线连成功过的手机（[knownPhones]）。本应用没在运行时由系统拉起来。
+     * 自动连接手机的模式（默认 [AutoConnectMode.CLIENT]：车机客户端模式，即快速回连）。
+     *
+     * - 车机客户端模式：应用启动、回到前台时，车机主动去拨用无线连成功过的手机（[knownPhones]）；
+     *   手机蓝牙连上车机时也拨（由系统广播拉起，见 BluetoothConnectionReceiver）。
+     * - BLE 广播：车机发广播、开蓝牙监听，等已配对的手机自己连上来。
+     * - 自动：车机支持 BLE 广播就走广播，不支持就走车机客户端模式。
+     * - 关闭：什么都不做。
+     *
+     * 旧版本只有一个开关（键 [KEY_CONNECT_ON_BLUETOOTH]，默认开）：没写过新模式时按它迁移，开 → 车机客户端模式，关 → 关闭。
      */
-    var connectOnBluetooth: Boolean
-        get() = prefs.getBoolean(KEY_CONNECT_ON_BLUETOOTH, true)
-        set(value) = prefs.edit { putBoolean(KEY_CONNECT_ON_BLUETOOTH, value) }
+    var autoConnectMode: AutoConnectMode
+        get() {
+            if (prefs.contains(KEY_AUTO_CONNECT_MODE)) return AutoConnectMode.fromName(prefs.getString(KEY_AUTO_CONNECT_MODE, null))
+            // 老版本只存过一个布尔开关（默认开）：开着的按「车机客户端模式」算，关着的按「关闭」。
+            return if (prefs.getBoolean(KEY_CONNECT_ON_BLUETOOTH, true)) AutoConnectMode.CLIENT else AutoConnectMode.OFF
+        }
+        set(value) {
+            prefs.edit {
+                putString(KEY_AUTO_CONNECT_MODE, value.name)
+                // 旧键一起写：老版本（或回退到老版本）读到的仍然是「开 / 关」，不会因为新模式看不懂而变成开。
+                putBoolean(KEY_CONNECT_ON_BLUETOOTH, value.enabled)
+            }
+        }
+
+    /** 自动连接开着（不是「关闭」）。旧代码按布尔开关判断的地方改看这个。 */
+    val connectOnBluetooth: Boolean get() = autoConnectMode.enabled
 
     /**
-     * 首页显示「快速连接」按钮（默认开）：开着时首页在「开始连接」左边多一个「快速连接」，一点就拨上次连成功的那台手机。
-     * 有些车机（例如蓝牙广播被定制 ROM 拦掉的）走不通车机主动拨号，那就去设置里把这个按钮关掉。
+     * 首页显示「快速回连」按钮（默认开）：开着时首页在「开始连接」左边多一个「快速回连」，一点就拨上次连成功的那台手机。
+     * 和「自动连接手机」的模式无关——模式是启动 / 回前台时自动连，这个按钮是车主自己点。
      */
     var quickConnect: Boolean
         get() = prefs.getBoolean(KEY_QUICK_CONNECT, true)
@@ -140,6 +160,7 @@ class WirelessPreferences(context: Context) {
         private const val KEY_WIRED_ONLY = "wired_only"
         private const val KEY_QUICK_CONNECT = "quick_connect"
         private const val KEY_CONNECT_ON_BLUETOOTH = "connect_on_bluetooth"
+        private const val KEY_AUTO_CONNECT_MODE = "auto_connect_mode"
         private const val KEY_AUTO_RECONNECT = "auto_reconnect"
         private const val KEY_KNOWN_PHONES = "known_phones"
 

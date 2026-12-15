@@ -42,3 +42,27 @@ data class UsbEndpointDescription(
         const val TYPE_INTERRUPT = 3
     }
 }
+
+/** 备用设置号的推导。 */
+object AlternateSettings {
+
+    /**
+     * 按 `UsbDevice.getInterface(i)` 的接口号序列，数出每一项的备用设置号。
+     *
+     * `UsbInterface.getAlternateSetting` 是 API 21 才有；安卓 4.1～4.4 上只能靠描述符顺序数：
+     * 安卓会把同一个接口的每个备用设置各展开成一项，所以「这个接口号第几次出现（从 0 起）」就是它的备用设置号。
+     *
+     * 数错后果很重：NCM 数据口的备用 0 是没有端点的那个设置，切过去之后 `bulkTransfer` 每次都立刻返回 -1，
+     * 数据面一帧都收不到（4.2 车机上实测就是这样）。
+     *
+     * @param interfaceIds 按 `getInterface(i)` 顺序的接口号（`bInterfaceNumber`）。
+     */
+    fun derive(interfaceIds: List<Int>): List<Int> {
+        val seen = HashMap<Int, Int>()
+        return interfaceIds.map { id ->
+            val ordinal = seen[id] ?: 0
+            seen[id] = ordinal + 1
+            ordinal
+        }
+    }
+}

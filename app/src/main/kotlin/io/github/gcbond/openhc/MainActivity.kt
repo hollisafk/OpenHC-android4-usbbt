@@ -4,12 +4,13 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
+import android.media.AudioManager
 import android.content.pm.PackageManager
 import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.Bundle
-import android.util.Log
 import android.view.KeyEvent
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -21,6 +22,9 @@ import io.github.gcbond.openhc.connection.DeviceInfo
 import io.github.gcbond.openhc.connection.Notice
 import io.github.gcbond.openhc.connection.Phase
 import io.github.gcbond.openhc.core.hisight.HiSightInput
+import io.github.gcbond.openhc.platform.compat.DiagLog
+import io.github.gcbond.openhc.platform.media.CallVolumeGate
+import io.github.gcbond.openhc.platform.media.CallVolumeKeys
 import io.github.gcbond.openhc.platform.net.VpnConsent
 import io.github.gcbond.openhc.projection.ProjectionView
 import io.github.gcbond.openhc.settings.AppSettings
@@ -31,6 +35,8 @@ import io.github.gcbond.openhc.settings.MediaKeyPreferences
 import io.github.gcbond.openhc.settings.PendingSetting
 import io.github.gcbond.openhc.settings.ReconnectReminder
 import io.github.gcbond.openhc.settings.WirelessPreferences
+import io.github.gcbond.openhc.settings.WiredNetworkMode
+import io.github.gcbond.openhc.settings.WiredNetworkPreferences
 import io.github.gcbond.openhc.startup.BootStart
 import io.github.gcbond.openhc.startup.BootStartPolicy
 import io.github.gcbond.openhc.ui.HomeActions
@@ -203,7 +209,7 @@ class MainActivity : Activity() {
                     prefs.carHotspot = false
                     renderCurrent()
                 },
-                // 首页「快速连接」：和设置页「让车机连这台手机」同一个动作，只是不用手选——直接拨上次连成功的那台。
+                // 首页「快速回连」：和设置页「让车机连这台手机」同一个动作，只是不用手选——直接拨上次连成功的那台。
                 onQuickConnect = { quickConnect() },
             ),
             onShowProjection = {
@@ -226,7 +232,7 @@ class MainActivity : Activity() {
     }
 
     /**
-     * 首页「快速连接」：和设置页「让车机连这台手机」走同一套（[WirelessStartFlow.reconnect]），
+     * 首页「快速回连」：和设置页「让车机连这台手机」走同一套（[WirelessStartFlow.reconnect]），
      * 区别只是不用车主手选——直接拨上次连成功的那台手机。
      *
      * 还没连成功过任何手机时不拨：先提示用「开始连接」扫码连一次，之后这个按钮就有目标了。
@@ -242,7 +248,7 @@ class MainActivity : Activity() {
         // 走「车机主动回连」这条：车机去拨手机的蓝牙控制通道，手机不会把它当成「附近的发现」，
         // 屏幕上也就不用弹确认卡片 —— 这是 hicar-android-demo 已验证过的免确认回连路径。
         // 以前这里是「出二维码 + 顺手拨一下」，手机那边一律走发现流程，每次都得手动点「连接」。
-        wirelessStart.reconnect(last, "首页快速连接")
+        wirelessStart.reconnect(last, "首页快速回连")
     }
 
     /** 打开设置页：先记下「下次连接才生效」各项此刻的值，回来时对比。 */    private fun openSettings() {
@@ -426,9 +432,13 @@ class MainActivity : Activity() {
             if (bar > 0) io.github.gcbond.openhc.connection.DisplayArea.measuredNavigationBarHeight = bar
         }
         wireless.onAppForeground()
+        // 正在等 USB 授权时被别的应用抢走前台，回来要补一次：授权其实给了就直接继续，没给就重新弹框。
+        // 必须排在 startIfPlugged 之前——它只在「没在连接」时才动手，等授权时是有连接的。
+        controller.onUiForeground()
         // 回到前台时手机插着、没在连接、也没在这次插入上点过停止：当作刚插上（插线优先）。
         // 还没同意过 VPN 授权时不自动弹授权框（拒绝后每次回到前台都会弹），等用户点首页的按钮。
-        controller.startIfPlugged { if (VpnConsent.isGranted(this)) requestStart(StartKind.PLUGGED) }
+        // 不需要 VPN 授权也能连（没有授权就走用户态协议栈），所以插着就自动开始。
+        controller.startIfPlugged { requestStart(StartKind.PLUGGED) }
     }
 
     override fun onPause() {
@@ -445,11 +455,45 @@ class MainActivity : Activity() {
      * 界面没处理的方向盘、媒体键交给 [io.github.gcbond.openhc.input.MediaKeys]：有能发键的连接时转给手机并吃掉，
      * 系统就不再把它派给别的媒体应用；没有连接时照常交给系统。
      */
-    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean =
-        io.github.gcbond.openhc.input.MediaKeys.onWindowKey(event) || super.onKeyDown(keyCode, event)
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (handleVolumeKey(event)) return true
+        return io.github.gcbond.openhc.input.MediaKeys.onWindowKey(event) || super.onKeyDown(keyCode, event)
+    }
 
-    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean =
-        io.github.gcbond.openhc.input.MediaKeys.onWindowKey(event) || super.onKeyUp(keyCode, event)
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        // 音量键按下时已经调过（见 handleVolumeKey），抬起也吃掉，免得系统再调一次。
+        if (CallVolumeKeys.isVolumeKey(keyCode) && CallVolumeGate.active()) return true
+        return io.github.gcbond.openhc.input.MediaKeys.onWindowKey(event) || super.onKeyUp(keyCode, event)
+    }
+
+    /**
+     * 通话声音在响时，车机音量键改成调通话音量。
+     *
+     * 为什么要在界面里接住：通话那一路的音轨在 `STREAM_VOICE_CALL` 上，而我们没走通话模式，车机的音量键
+     * 只调 `STREAM_MUSIC`，通话中按音量键完全没反应（rk3399 实测）。车机音量键是物理按键，只会派给前台窗口，
+     * 所以只能在前台窗口这一层拦。
+     *
+     * 只在按下（且不是自动重复）时调一次，抬起直接吃掉；不接住时返回 false，交还系统照常调媒体音量。
+     */
+    private fun handleVolumeKey(event: KeyEvent): Boolean {
+        if (!CallVolumeKeys.isVolumeKey(event.keyCode)) return false
+        if (event.action != KeyEvent.ACTION_DOWN || event.repeatCount > 0) return false
+        val adjust = CallVolumeKeys.adjust(inCall = CallVolumeGate.active(), keyCode = event.keyCode) ?: return false
+        val manager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
+        return try {
+            manager.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL, adjust, AudioManager.FLAG_SHOW_UI)
+            DiagLog.i(
+                TAG,
+                "通话中按音量键：调到通话音量 ${if (adjust > 0) "加" else "减"}，现在 " +
+                    "${manager.getStreamVolume(AudioManager.STREAM_VOICE_CALL)}/" +
+                    "${manager.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)}",
+            )
+            true
+        } catch (e: RuntimeException) {
+            DiagLog.w(TAG, "通话中按音量键没调成（${e.javaClass.simpleName}：${e.message}），交还系统")
+            false
+        }
+    }
 
     /**
      * 返回键：设置页、投屏页都回首页；投屏时连接保持，可以再回到投屏画面。
@@ -479,13 +523,13 @@ class MainActivity : Activity() {
     private fun handleLaunch(intent: Intent?) {
         if (BootStart.isBootLaunch(intent)) {
             if (BootStart.waitForCable(this)) {
-                Log.i(TAG, "开机自动打开：开始等插线")
+                DiagLog.i(TAG, "开机自动打开：开始等插线")
                 requestStart(StartKind.BOOT)
             } else {
-                Log.i(TAG, "开机自动打开：不等插线（插线时由系统拉起本应用再开始有线），无线自动连手机")
+                DiagLog.i(TAG, "开机自动打开：不等插线（插线时由系统拉起本应用再开始有线），无线自动连手机")
             }
         } else if (intent?.action == BootStartPolicy.ACTION_SHOW_PROJECTION) {
-            Log.i(TAG, "开机静默连接：手机连上了，界面带到前台")
+            DiagLog.i(TAG, "开机静默连接：手机连上了，界面带到前台")
         } else {
             handleUsbAttach(intent)
         }
@@ -497,7 +541,7 @@ class MainActivity : Activity() {
         if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
         // 被「设备接入」拉起，说明用户在系统框里同意过用本应用打开手机：之后有线会话先等系统自动授权。
         settings.usbAttachAccepted = true
-        Log.i(TAG, "插线拉起")
+        DiagLog.i(TAG, "插线拉起")
         // 这次「接入」是不是真的插上了手机（不是手机切换模式时的重新枚举）：真插上了就插线优先，让无线让出。
         controller.checkPlug { real ->
             if (real) requestStart(StartKind.PLUGGED) else requestStart(StartKind.USB_ATTACHED)
@@ -510,7 +554,7 @@ class MainActivity : Activity() {
         val blocked = if (kind == StartKind.PLUGGED) wireless.phoneOnWireless else wireless.blocksWired
         if (blocked) {
             // 两种连接同时只能有一种：插线拉起时只记一笔，用户点开始时给出原因。
-            Log.i(TAG, "无线连接正在进行，不开始有线连接（$kind）")
+            DiagLog.i(TAG, "无线连接正在进行，不开始有线连接（$kind）")
             if (kind == StartKind.START) {
                 controller.reportBlocked(Notice.StartFailed(getString(R.string.wireless_notice_wireless_active)))
             }
@@ -545,7 +589,7 @@ class MainActivity : Activity() {
             REQ_NOTIFICATION -> askNextPermission()
             REQ_MIC -> {
                 if (grantResults.firstOrNull() != PackageManager.PERMISSION_GRANTED) {
-                    Log.i(TAG, "用户没有给录音权限：这次不声明车机麦克风")
+                    DiagLog.i(TAG, "用户没有给录音权限：这次不声明车机麦克风")
                     Toast.makeText(this, R.string.mic_permission_denied, Toast.LENGTH_LONG).show()
                 }
                 askNextPermission()
@@ -559,23 +603,25 @@ class MainActivity : Activity() {
 
     private fun continueStart() {
         val kind = pendingStart ?: return
-        when (val consent = VpnConsent.check(this)) {
-            VpnConsent.Status.Granted -> {
-                pendingStart = null
-                dispatch(kind)
+        pendingStart = null
+        // 开始连接一般不问 VPN 授权：有线在没有授权时会自己改走用户态协议栈（不建 TUN、不需要任何特权），
+        // 功能一样，没必要为了这件事打断用户。
+        // 例外是设置里选了「总是 TUN」：那一档没有授权就完全连不上（用户明确要 TUN，不能偷偷降级），
+        // 这时直接拉起系统授权页，否则「授权 VPN（必须）」按钮点了等于什么都没发生。
+        if (WiredNetworkPreferences(this).mode == WiredNetworkMode.TUN) {
+            when (VpnConsent.request(this, REQ_VPN)) {
+                VpnConsent.Status.Granted -> dispatch(kind)
+                is VpnConsent.Status.NeedsUserConsent -> {
+                    // 等 onActivityResult 回来再 dispatch；期间用户再点开始不算数，先记着。
+                    pendingStart = kind
+                }
+                is VpnConsent.Status.Unavailable -> {
+                    controller.reportBlocked(Notice.VpnUnavailable(getString(R.string.vpn_dialog_missing)))
+                }
             }
-            is VpnConsent.Status.NeedsUserConsent -> try {
-                @Suppress("DEPRECATION")
-                startActivityForResult(consent.intent, REQ_VPN)
-            } catch (e: ActivityNotFoundException) {
-                pendingStart = null
-                controller.reportBlocked(Notice.VpnUnavailable(getString(R.string.vpn_dialog_missing)))
-            }
-            is VpnConsent.Status.Unavailable -> {
-                pendingStart = null
-                controller.reportBlocked(Notice.VpnUnavailable(consent.reason))
-            }
+            return
         }
+        dispatch(kind)
     }
 
     @Deprecated("安卓 4.x 上没有 Activity Result API")
@@ -588,13 +634,16 @@ class MainActivity : Activity() {
             return
         }
         if (requestCode != REQ_VPN) return
+        // 「授权 VPN（必须）」按钮拉起的系统授权页回来了：同意就直接开始这次连接（pendingStart 是点按钮时记下的）。
+        // 不同意就留在首页，提示还是「需要授权」——那一档没有授权确实连不上。
         val kind = pendingStart
         pendingStart = null
-        if (kind == null) return
         if (resultCode == RESULT_OK && VpnConsent.isGranted(this)) {
-            dispatch(kind)
+            DiagLog.i(TAG, "用户同意 VPN 授权：有线连接走 TUN")
+            if (kind != null) dispatch(kind)
+            renderCurrent()
         } else {
-            Log.i(TAG, "用户没有同意 VPN 授权")
+            DiagLog.i(TAG, "用户没有同意 VPN 授权")
             controller.reportBlocked(Notice.VpnConsentRequired)
         }
     }

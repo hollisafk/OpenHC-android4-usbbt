@@ -62,6 +62,13 @@ class DmsdpSession(
     private val mic = config.mic?.let {
         MicSession(it, cipher, random, micListener, ::sendSpeakerText, { nextCSeq++ }, ::phoneClockUs)
     }
+    private val virtualModem = config.virtualModem?.let {
+        VirtualModemSession(cipher, random, config.phoneIp, audioListener, micListener, ::sendSpeakerText) { nextCSeq++ }
+    }
+
+    /** 虚拟 Modem 两个方向累计收到的字节数（只用于诊断与日志）。 */
+    private var virtualModemSpeakerBytes = 0L
+    private var virtualModemMicBytes = 0L
 
     /** 最近一次时间同步请求里手机的单调时钟（微秒）和收到它的本机时间；麦克风时间戳用。 */
     private var phoneTimeUs: Long? = null
@@ -127,6 +134,13 @@ class DmsdpSession(
                 requireFiles().feed(channel, data, offset, length, nowMillis, out)
             DmsdpChannel.AUDIO -> audioQuietly(out) { speaker?.feed(data, offset, length, out) }
             DmsdpChannel.MIC -> audioQuietly(out) { mic?.feed(length, out) }
+            // 通话下行：与媒体音频同一套拆包（AB + 长度 + IV16 + AES-CTR → RTP → AAC），解出的包走通话音轨。
+            DmsdpChannel.VIRMODEM_SPEAKER -> audioQuietly(out) {
+                virtualModemSpeakerBytes += length
+                virtualModem?.feedSpeaker(data, offset, length, out)
+            }
+            // 通话上行只作流量记账：声音由麦克风采集侧直接送，不经这里。
+            DmsdpChannel.VIRMODEM_MIC -> audioQuietly(out) { virtualModemMicBytes += length }
         }
         return out.list
     }
@@ -161,6 +175,8 @@ class DmsdpSession(
             DmsdpChannel.FILE_CONTROL, DmsdpChannel.FILE_DATA -> requireFiles().onConnected(channel, out)
             DmsdpChannel.AUDIO -> audioQuietly(out) { speaker?.onConnected(nowMillis, out) }
             DmsdpChannel.MIC -> audioQuietly(out) { mic?.onConnected(nowMillis, out) }
+            DmsdpChannel.VIRMODEM_SPEAKER -> audioQuietly(out) { virtualModem?.speakerConnected(out) }
+            DmsdpChannel.VIRMODEM_MIC -> audioQuietly(out) { virtualModem?.micConnected(out) }
         }
         return out.list
     }
@@ -188,6 +204,8 @@ class DmsdpSession(
             DmsdpChannel.FILE_CONTROL, DmsdpChannel.FILE_DATA -> files?.onClosed(channel, out)
             DmsdpChannel.AUDIO -> audioQuietly(out) { speaker?.onClosed(out) }
             DmsdpChannel.MIC -> audioQuietly(out) { mic?.onClosed(out) }
+            DmsdpChannel.VIRMODEM_SPEAKER -> audioQuietly(out) { virtualModem?.speakerClosed(out) }
+            DmsdpChannel.VIRMODEM_MIC -> audioQuietly(out) { virtualModem?.micClosed(out) }
         }
         return out.list
     }
@@ -264,6 +282,40 @@ class DmsdpSession(
         return out.list
     }
 
+    /** [DmsdpAction.OpenVirtualModemSpeakers] 要的监听开好了：发 SETUP 给手机。 */
+    fun virtualModemSpeakersReady(port: Int): List<DmsdpOutput> {
+        require(port in 1..0xFFFF) { "端口超出范围: $port" }
+        checkUsable()
+        val out = Outputs()
+        audioQuietly(out) { virtualModem?.speakersReady(port, out) }
+        return out.list
+    }
+
+    /** 虚拟 Modem 扬声器监听开不了：不发 SETUP，结束这次会话。 */
+    fun virtualModemSpeakersFailed(reason: String): List<DmsdpOutput> {
+        checkUsable()
+        val out = Outputs()
+        audioQuietly(out) { virtualModem?.speakersFailed(reason, out) }
+        return out.list
+    }
+
+    /** [DmsdpAction.OpenVirtualModemMic] 要的监听开好了：回手机 SETUP 的 200（数据端口 [port]）。 */
+    fun virtualModemMicReady(port: Int): List<DmsdpOutput> {
+        require(port in 1..0xFFFF) { "端口超出范围: $port" }
+        checkUsable()
+        val out = Outputs()
+        audioQuietly(out) { virtualModem?.micReady(port, out) }
+        return out.list
+    }
+
+    /** 虚拟 Modem 麦克风监听开不了：不回 SETUP 的 200，结束这次会话。 */
+    fun virtualModemMicFailed(reason: String): List<DmsdpOutput> {
+        checkUsable()
+        val out = Outputs()
+        audioQuietly(out) { virtualModem?.micFailed(reason, out) }
+        return out.list
+    }
+
     /** 麦克风监听开不了：不回 SETUP，结束这次麦克风会话。 */
     fun micListenerFailed(reason: String): List<DmsdpOutput> {
         checkUsable()
@@ -276,11 +328,19 @@ class DmsdpSession(
      * 送一块车机麦克风的声音（格式按手机这次要的：PCM 是 16 位小端交错样本，AAC 是一个带 ADTS 头的帧），
      * 返回要写到 [DmsdpChannel.MIC] 的帧。麦克风连接还没建立、会话已结束或作废时返回空列表（不抛异常）。
      */
+    /** 通话上行（虚拟 Modem 麦克风）是否正在推流：此时声音走它的 UDP，不再走媒体麦克风通道。 */
+    val virtualModemUplinkActive: Boolean get() = virtualModem?.uplinkStreaming == true
+
     fun sendMicAudio(data: ByteArray, offset: Int, length: Int, nowMillis: Long): List<DmsdpOutput> {
         checkRange(data, offset, length)
         if (failed || closed) return emptyList()
         val out = Outputs()
-        audioQuietly(out) { mic?.sendAudio(data, offset, length, out) }
+        // 通话中（虚拟 Modem 上行在流）声音走虚拟 Modem 的 UDP；否则走媒体麦克风通道。
+        if (virtualModem?.uplinkStreaming == true) {
+            audioQuietly(out) { virtualModem.sendMicAudio(data, offset, length, nowMillis, out) }
+        } else {
+            audioQuietly(out) { mic?.sendAudio(data, offset, length, out) }
+        }
         return out.list
     }
 
@@ -476,6 +536,8 @@ class DmsdpSession(
             }
             speaker != null && speaker.accepts(message) -> audioQuietly(out) { speaker.onMessage(message, nowMillis, out) }
             mic != null && mic.accepts(message) -> audioQuietly(out) { mic.onMessage(message, nowMillis, out) }
+            virtualModem != null && virtualModem.accepts(message) ->
+                audioQuietly(out) { virtualModem.onMessage(message, nowMillis, out) }
             else -> out.event(DmsdpEvent.UnhandledControlMessage(message))
         }
     }
@@ -549,6 +611,17 @@ class DmsdpSession(
                 audioQuietly(out) { speaker.onPhoneState(record.module, record.type, record.data, out) }
             speaker != null && record.module == PhoneAudioFocus.MODULE_AUDIO ->
                 audioQuietly(out) { speaker.onFocusRecord(record.type, record.data, nowMillis, out) }
+            // 手机的虚拟调制解调器能力询问（type 523）：必须应答，否则手机把通话音频留在自己身上。
+            // 应答走同一个 type 523，见 [VirtualModemMessages]。
+            record.module == MODULE_MANAGEMENT && record.type == VirtualModemMessages.TYPE_CAPABILITY -> {
+                if (VirtualModemMessages.isCapabilityQuery(record.data)) {
+                    val reply = VirtualModemMessages.capabilityReply(record.data, config.host.deviceName)
+                    sendRecord(MODULE_MANAGEMENT, VirtualModemMessages.TYPE_CAPABILITY, reply, out)
+                    out.event(DmsdpEvent.VirtualModemCapabilityAnswered(reply))
+                } else {
+                    out.event(DmsdpEvent.UnhandledDeviceData(record.module, record.type, record.data))
+                }
+            }
             record.module == MODULE_MANAGEMENT && record.type == TYPE_MANAGEMENT && files != null -> {
                 val handled = files.onManagement(
                     record.data,

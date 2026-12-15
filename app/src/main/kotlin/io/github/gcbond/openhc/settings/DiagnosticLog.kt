@@ -2,8 +2,11 @@ package io.github.gcbond.openhc.settings
 
 import android.content.Context
 import android.util.Log
+import java.io.BufferedWriter
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
+import java.io.OutputStreamWriter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -37,6 +40,39 @@ object DiagnosticLog {
     private var file: File? = null
     private val lock = Any()
 
+    /** 复用的输出流，避免每行开关一次文件（见 [append]）。 */
+    private var pending: BufferedWriter? = null
+
+    /** [pending] 对应的文件；换文件时要重开。 */
+    private var pendingFile: File? = null
+
+    /**
+     * 「记录连接日志」开关的当前值。关掉时 [log]、[append] 直接返回：文件不写，logcat 也不打。
+     *
+     * 为什么要能关：投屏时协议线程上每秒几十上百条日志，光是格式化 + 写页缓存也是开销；
+     * 平时不出问题时关掉，一分钱不花，要排查了再打开。
+     */
+    @Volatile
+    private var enabled = true
+
+    /**
+     * 每行日志前面带上的版本号，形如 `v0.3.3-android4(308) `。应用启动时由 [setVersion] 设好。
+     *
+     * 为什么要每行都带：日志超过上限只留最后一段（[trim]），开头那次启动的记录会被裁掉；
+     * 而手上这个包到底是不是刚打的那个，恰恰是最先要确认的事（常常拿旧包装上去试）。
+     * 每行都带上，截哪一段都看得出是哪个版本。
+     */
+    @Volatile
+    private var versionPrefix = ""
+
+    /** 设置版本前缀，应用启动时调一次。 */
+    fun setVersion(name: String, code: Int) {
+        versionPrefix = "v$name($code) "
+    }
+
+    /** 当前的版本前缀（崩溃日志和测试用）。 */
+    fun versionPrefix(): String = versionPrefix
+
     /** 应用启动时调一次。拿不到私有目录就只往 logcat 写。 */
     fun init(context: Context) {
         synchronized(lock) {
@@ -46,7 +82,21 @@ object DiagnosticLog {
                 null
             }
         }
+        enabled = try {
+            AppSettings(context).diagnosticLogEnabled
+        } catch (e: RuntimeException) {
+            true
+        }
     }
+
+    /** 设置页切换开关时调：立即生效，关掉时把复用的输出流也关掉。 */
+    fun setEnabled(value: Boolean) {
+        enabled = value
+        if (!value) synchronized(lock) { closeWriter() }
+    }
+
+    /** 当前是否在记日志。 */
+    fun isEnabled(): Boolean = enabled
 
     /** 当前日志文件；没有初始化或不可写时为 null。 */
     fun file(): File? = synchronized(lock) { file }
@@ -62,26 +112,85 @@ object DiagnosticLog {
      * 写文件失败只往 logcat 记一次，不抛异常——诊断日志不能影响投屏。
      */
     fun log(tag: String, message: String) {
-        Log.i(tag, message)
+        if (!enabled) return
+        val text = versionPrefix + message
+        Log.i(tag, text)
+        writeLine(tag, text)
+    }
+
+    /**
+     * 只写文件，不再写 logcat。给平台层的 `DiagLog` 用：那边已经写过 logcat，这里再写一遍会重复一行。
+     */
+    fun append(tag: String, message: String) {
+        if (!enabled) return
+        writeLine(tag, versionPrefix + message)
+    }
+
+    /**
+     * 不管「记录连接日志」开关都写一条（崩溃用）。开关关掉时照旧不做每帧日志、也不写 logcat，
+     * 但崩溃一辈子只有一次，这条不留下就等于这个包白跑了。
+     */
+    fun appendAlways(tag: String, message: String) {
+        writeLine(tag, versionPrefix + message)
+    }
+
+    /** 真正落到文件的那一步。 */
+    private fun writeLine(tag: String, message: String) {
         val target = synchronized(lock) { file } ?: return
         val line = "${timeFormat.format(Date())} $tag/$message\n"
         try {
             synchronized(lock) {
-                if (target.length() > MAX_BYTES) trim(target)
-                target.appendText(line, Charsets.UTF_8)
+                if (target.length() + line.length > MAX_BYTES) trim(target)
+                // 复用同一个输出流：以前每行都 appendText（开文件 → 写 → 关），投屏时每秒几十上百行，
+                // 全在协议线程上同步做，光是开关文件就把协议线程拖慢，画面跟着卡、声音也跟着断。
+                val writer = writerFor(target)
+                writer.append(line)
+                // 每行都 flush：车机上随时可能被拔线或被杀，缓冲在内存里的日志会丢。
+                // 一次 write 到页缓存，代价远小于一次 open/close。
+                writer.flush()
             }
         } catch (e: RuntimeException) {
+            closeWriter()
             Log.w(TAG, "写诊断日志失败：${e.javaClass.simpleName}")
         } catch (e: IOException) {
+            closeWriter()
             Log.w(TAG, "写诊断日志失败：${e.javaClass.simpleName}")
         }
+    }
+
+    /** 当前日志文件的输出流；文件换了或还没开时新建。调用方必须持有 [lock]。 */
+    private fun writerFor(target: File): BufferedWriter {
+        val current = pending
+        if (current != null && pendingFile == target) return current
+        closeWriter()
+        val writer = BufferedWriter(OutputStreamWriter(FileOutputStream(target, true), Charsets.UTF_8))
+        pending = writer
+        pendingFile = target
+        return writer
+    }
+
+    /** 关掉复用的输出流。调用方必须持有 [lock]。 */
+    private fun closeWriter() {
+        try {
+            pending?.close()
+        } catch (e: IOException) {
+            // 关不掉也没别的办法，下次会重新开。
+        } catch (e: RuntimeException) {
+            // 同上。
+        }
+        pending = null
+        pendingFile = null
     }
 
     /** 清空日志（设置页「清空日志」用）。 */
     fun clear() {
         val target = synchronized(lock) { file } ?: return
         try {
-            target.delete()
+            synchronized(lock) {
+                // 先关掉复用的流再删文件，否则删掉的只是目录项，旧流还占着句柄。
+                closeWriter()
+                target.delete()
+            }
         } catch (e: RuntimeException) {
             Log.w(TAG, "清空诊断日志失败：${e.javaClass.simpleName}")
         }
@@ -116,6 +225,8 @@ object DiagnosticLog {
      * 以前是整个文件删掉重来，一次会丢光历史日志。
      */
     private fun trim(target: File) {
+        // 复用的输出流还指着这个文件，直接重写会让它后面的写入落到旧位置。先关掉，写完再按需重开。
+        closeWriter()
         val all = target.readBytes()
         if (all.size <= KEEP_BYTES) return
         var start = all.size - KEEP_BYTES.toInt()

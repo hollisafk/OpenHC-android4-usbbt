@@ -8,7 +8,6 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
-import android.util.Log
 import androidx.core.app.NotificationChannelCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -17,6 +16,7 @@ import androidx.core.content.ContextCompat
 import io.github.gcbond.openhc.AppIntents
 import io.github.gcbond.openhc.OpenHcApp
 import io.github.gcbond.openhc.R
+import io.github.gcbond.openhc.platform.compat.DiagLog
 
 /**
  * 有线投屏的前台服务：用户要求连接期间（等插线、连接、投屏、等拔线重插）留在前台，切到后台也不断连。
@@ -73,7 +73,7 @@ class ConnectionService : Service() {
             true
         } catch (e: RuntimeException) {
             // 安卓 12 起后台启动被拒（ForegroundServiceStartNotAllowedException）、安卓 14 起前置条件不满足（SecurityException）。
-            Log.e(TAG, "进不了前台", e)
+            DiagLog.e(TAG, "进不了前台", e)
             controller.onServiceStartFailed("${e.javaClass.simpleName}：${e.message}")
             leaving = true
             stopSelf(lastStartId)
@@ -97,7 +97,7 @@ class ConnectionService : Service() {
             try {
                 NotificationManagerCompat.from(this).notify(NOTIFICATION_ID, build(content))
             } catch (e: SecurityException) {
-                Log.w(TAG, "更新通知失败：${e.message}")
+                DiagLog.w(TAG, "更新通知失败：${e.message}")
             }
         }
     }

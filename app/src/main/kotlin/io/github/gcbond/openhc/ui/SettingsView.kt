@@ -11,7 +11,6 @@ import android.os.Looper
 import android.provider.Settings
 import android.text.InputFilter
 import android.text.InputType
-import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -36,14 +35,22 @@ import io.github.gcbond.openhc.connection.VideoClarity
 import io.github.gcbond.openhc.platform.media.AudioPreview
 import io.github.gcbond.openhc.platform.media.AudioStreamChoice
 import io.github.gcbond.openhc.platform.media.AudioUsage
+import io.github.gcbond.openhc.platform.media.DecoderCatalog
+import io.github.gcbond.openhc.platform.bluetooth.BleBeacon
+import io.github.gcbond.openhc.platform.bluetooth.BluetoothStatus
 import io.github.gcbond.openhc.platform.net.VpnConsent
 import io.github.gcbond.openhc.platform.usbbt.UsbBtController
 import io.github.gcbond.openhc.platform.usbbt.UsbBtDongles
+import io.github.gcbond.openhc.settings.AppLog
 import io.github.gcbond.openhc.settings.AppSettings
 import io.github.gcbond.openhc.settings.AudioPreferences
+import io.github.gcbond.openhc.settings.AutoConnectMode
 import io.github.gcbond.openhc.settings.ClarityPreferences
 import io.github.gcbond.openhc.settings.MediaKeyPreferences
 import io.github.gcbond.openhc.settings.PcmPhoneRecord
+import io.github.gcbond.openhc.settings.VideoPreferences
+import io.github.gcbond.openhc.settings.WiredNetworkMode
+import io.github.gcbond.openhc.settings.WiredNetworkPreferences
 import io.github.gcbond.openhc.settings.WirelessNetworkPreferences
 import io.github.gcbond.openhc.settings.WirelessPreferences
 import io.github.gcbond.openhc.startup.BootOutcome
@@ -313,13 +320,41 @@ internal class SettingsView(context: Context) : ScrollView(context) {
         val fpsLabels = fpsValues.map {
             if (it == 0) context.getString(R.string.settings_choice_auto) else context.getString(R.string.settings_fps_fixed, it)
         }
+        val videoPrefs = VideoPreferences(context)
+        val softwareDecode = videoPrefs.softwareDecode
         rows += choiceRow(
             title = context.getString(R.string.settings_fps),
             options = fpsLabels,
             selected = fpsValues.indexOf(settings.fps).coerceAtLeast(0),
-            description = null,
+            description = if (softwareDecode) {
+                context.getString(R.string.settings_fps_hint) + " " + context.getString(R.string.settings_fps_software_hint)
+            } else {
+                context.getString(R.string.settings_fps_hint)
+            },
         ) { index ->
             settings.fps = fpsValues[index]
+            rebuild()
+        }
+
+        // 解码方式：硬件优先 / 软件解码。硬件解不动时换软件，帧率低一点但不会把连接拖垮。
+        val decodeModes = DecoderCatalog.Mode.entries
+        rows += choiceRow(
+            title = context.getString(R.string.settings_decode_mode),
+            options = decodeModes.map {
+                context.getString(
+                    if (it == DecoderCatalog.Mode.AUTO) {
+                        R.string.settings_decode_mode_auto
+                    } else {
+                        R.string.settings_decode_mode_software
+                    },
+                )
+            },
+            selected = decodeModes.indexOf(videoPrefs.decodeMode).coerceAtLeast(0),
+            description = context.getString(
+                if (softwareDecode) R.string.settings_decode_mode_hint_software else R.string.settings_decode_mode_hint_auto,
+            ),
+        ) { index ->
+            videoPrefs.decodeMode = decodeModes[index]
             rebuild()
         }
 
@@ -439,7 +474,7 @@ internal class SettingsView(context: Context) : ScrollView(context) {
             rebuild()
         }
 
-        // 首页显示「快速连接」（默认开）。
+        // 首页显示「快速回连」（默认开）。
         rows += switchRow(
             context = context,
             title = context.getString(R.string.settings_wireless_quick_connect),
@@ -496,10 +531,56 @@ internal class SettingsView(context: Context) : ScrollView(context) {
             rebuild()
         }
 
+        // 有线连接方式：自动 / 总是 TUN / 总是用户态协议栈（默认自动，保持老行为）。
+        rows += wiredModeRow(rebuild)
+
         // 无线方式：车机开热点 / 5 GHz 直连 / 车机自带热点（三选，和 main 一致）。
         rows += wirelessModeRow(wirelessPrefs, rebuild)
 
         return settingsGroup(context, context.getString(R.string.settings_group_connection), showTitle = !railMode, rows = rows)
+    }
+
+    /**
+     * 有线连接方式：自动 / 总是 TUN / 总是用户态协议栈。默认「自动」保持老行为（有 VPN 授权走 TUN，没有降级）。
+     * 车机上常开代理（Clash 之类）时选「用户态协议栈」，两者不抢 VPN。下次有线连接生效。
+     */
+    private fun wiredModeRow(rebuild: () -> Unit): View {
+        val prefs = WiredNetworkPreferences(context)
+        val modes = WiredNetworkMode.entries
+        val labels = listOf(
+            context.getString(R.string.settings_wired_mode_auto),
+            context.getString(R.string.settings_wired_mode_tun),
+            context.getString(R.string.settings_wired_mode_user_stack),
+        )
+        val selected = modes.indexOf(prefs.mode).coerceAtLeast(0)
+        val vpnGranted = VpnConsent.isGranted(context)
+        // 「自动」时把这次会走哪条路直接写出来，车主不用去猜自己的授权状态。
+        val autoNote = context.getString(
+            R.string.settings_wired_mode_note_auto,
+            context.getString(
+                if (vpnGranted) R.string.settings_wired_mode_tun else R.string.settings_wired_mode_user_stack,
+            ),
+        )
+        return cardChoiceRow(
+            context = context,
+            title = context.getString(R.string.settings_wired_mode),
+            options = listOf(
+                CardOption(context.getString(R.string.settings_wired_mode_auto), autoNote),
+                CardOption(
+                    context.getString(R.string.settings_wired_mode_tun),
+                    context.getString(R.string.settings_wired_mode_note_tun),
+                ),
+                CardOption(
+                    context.getString(R.string.settings_wired_mode_user_stack),
+                    context.getString(R.string.settings_wired_mode_note_user_stack),
+                ),
+            ),
+            selected = selected,
+            description = context.getString(R.string.settings_wired_mode_hint),
+        ) { index ->
+            prefs.mode = modes[index]
+            rebuild()
+        }
     }
 
     /**
@@ -1168,17 +1249,8 @@ internal class SettingsView(context: Context) : ScrollView(context) {
             rebuild()
         }
 
-        // 自动连接手机。
-        rows += switchRow(
-            context = context,
-            title = context.getString(R.string.settings_wireless_connect_on_bt),
-            description = context.getString(R.string.settings_wireless_connect_on_bt_hint),
-            checked = wirelessPrefs.connectOnBluetooth,
-        ) { value ->
-            wirelessPrefs.connectOnBluetooth = value
-            (context.applicationContext as? io.github.gcbond.openhc.OpenHcApp)?.wireless?.onConnectOnBluetoothChanged()
-            rebuild()
-        }
+        // 自动连接手机：四种模式（默认车机客户端模式，即快速回连）。
+        rows += autoConnectModeRow(wirelessPrefs, rebuild)
 
         // 开机静默连接。
         rows += switchRow(
@@ -1238,6 +1310,55 @@ internal class SettingsView(context: Context) : ScrollView(context) {
         }
 
         return settingsGroup(context, context.getString(R.string.settings_boot_title), showTitle = !railMode, rows = rows)
+    }
+
+    /**
+     * 自动连接手机：四张卡片选一个（自动 / 车机客户端模式 / BLE 广播 / 关闭），默认车机客户端模式（快速回连）。
+     * 选中的模式在应用启动、回到前台时按它自动连；「自动」按车机能不能发 BLE 广播分流。改完立即生效。
+     */
+    private fun autoConnectModeRow(wirelessPrefs: WirelessPreferences, rebuild: () -> Unit): View {
+        val modes = AutoConnectMode.entries
+        val current = wirelessPrefs.autoConnectMode
+        val selected = modes.indexOf(current).coerceAtLeast(0)
+        val adapter = BluetoothStatus.adapter(context)
+        val bleSupported = BleBeacon.support(adapter) is BleBeacon.Support.Available
+        // 「自动」这张卡把这次会走哪条路直接写出来，车主不用自己判断车机支不支持广播。
+        val autoText = context.getString(
+            if (bleSupported) R.string.settings_auto_mode_auto_ble else R.string.settings_auto_mode_auto_client,
+        )
+        return cardChoiceRow(
+            context = context,
+            title = context.getString(R.string.settings_auto_mode),
+            options = listOf(
+                CardOption(context.getString(R.string.settings_auto_mode_auto), autoText),
+                CardOption(
+                    context.getString(R.string.settings_auto_mode_client),
+                    context.getString(R.string.settings_auto_mode_client_text),
+                ),
+                CardOption(
+                    context.getString(R.string.settings_auto_mode_beacon),
+                    context.getString(R.string.settings_auto_mode_beacon_text),
+                ),
+                CardOption(
+                    context.getString(R.string.settings_auto_mode_off),
+                    context.getString(R.string.settings_auto_mode_off_text),
+                ),
+            ),
+            selected = selected,
+            description = context.getString(R.string.settings_auto_mode_hint),
+            detail = { index ->
+                when (modes[index]) {
+                    AutoConnectMode.CLIENT -> detailNote(context, context.getString(R.string.settings_auto_mode_client_note))
+                    AutoConnectMode.BEACON -> detailNote(context, context.getString(R.string.settings_auto_mode_beacon_note))
+                    AutoConnectMode.AUTO -> detailNote(context, context.getString(R.string.settings_auto_mode_auto_note))
+                    AutoConnectMode.OFF -> null
+                }
+            },
+        ) { index ->
+            wirelessPrefs.autoConnectMode = modes[index]
+            (context.applicationContext as? io.github.gcbond.openhc.OpenHcApp)?.wireless?.onAutoConnectChanged()
+            rebuild()
+        }
     }
 
     private fun lastBootText(record: BootRecord): String {
@@ -1383,7 +1504,7 @@ internal class SettingsView(context: Context) : ScrollView(context) {
         note.visibility = View.GONE
         head.addView(actionButton(context, context.getString(R.string.settings_audio_preview)) {
             AudioPreview.play(usage, selected, lowLatency) { result ->
-                Log.i("OpenHC-Audio", "试听${usage.label}：声道 ${AudioStreamChoice.label(result.stream)}")
+                AppLog.i("OpenHC-Audio", "试听${usage.label}：声道 ${AudioStreamChoice.label(result.stream)}")
                 Handler(Looper.getMainLooper()).post {
                     note.text = previewText(result)
                     note.visibility = View.VISIBLE
@@ -1443,6 +1564,19 @@ internal class SettingsView(context: Context) : ScrollView(context) {
     // ---------- 诊断 ----------
 
     private fun diagnosticGroup(): View {
+        // 日志总开关（默认开）。关掉后一行都不记：文件不写、logcat 也不打，投屏时省掉全部日志开销。
+        // 出了问题再打开，重现一次就能拿到现场。
+        val enabledRow = switchRow(
+            context = context,
+            title = context.getString(R.string.settings_log_enabled),
+            description = context.getString(R.string.settings_log_enabled_hint),
+            checked = io.github.gcbond.openhc.settings.DiagnosticLog.isEnabled(),
+        ) { value ->
+            io.github.gcbond.openhc.settings.DiagnosticLog.setEnabled(value)
+            io.github.gcbond.openhc.platform.compat.DiagLog.enabled = value
+            AppSettings(context).diagnosticLogEnabled = value
+            rebuild()
+        }
         val view = settingsRow(
             context,
             context.getString(R.string.settings_log_open),
@@ -1493,7 +1627,7 @@ internal class SettingsView(context: Context) : ScrollView(context) {
             context,
             context.getString(R.string.settings_group_diagnostic),
             showTitle = !railMode,
-            rows = listOf(view, export, saveAs, share, bluetooth, clear),
+            rows = listOf(enabledRow, view, export, saveAs, share, bluetooth, clear),
         )
     }
 

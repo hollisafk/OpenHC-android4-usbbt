@@ -92,6 +92,24 @@ internal interface DmsdpLayer {
     /** 麦克风数据端口开不了。 */
     fun micListenerFailed(reason: String): List<DmsdpOutput> = emptyList()
 
+    /** 虚拟 Modem 通话下行（手机 → 车机）的监听开好了。 */
+    fun virtualModemSpeakersReady(port: Int): List<DmsdpOutput> = emptyList()
+
+    /** 虚拟 Modem 通话下行的监听开不了。 */
+    fun virtualModemSpeakersFailed(reason: String): List<DmsdpOutput> = emptyList()
+
+    /** 虚拟 Modem 通话上行（车机 → 手机）的监听开好了。 */
+    fun virtualModemMicReady(port: Int): List<DmsdpOutput> = emptyList()
+
+    /** 虚拟 Modem 通话上行的监听开不了。 */
+    fun virtualModemMicFailed(reason: String): List<DmsdpOutput> = emptyList()
+
+    /**
+     * 通话上行（虚拟 Modem 麦克风）是否正在推流。为 true 时车机麦克风的声音走虚拟 Modem 的 UDP，
+     * 不再依赖媒体麦克风的 TCP 连接。
+     */
+    val virtualModemUplinkActive: Boolean get() = false
+
     /** 送一块车机麦克风的声音。 */
     fun sendMicAudio(data: ByteArray, offset: Int, length: Int, nowMillis: Long): List<DmsdpOutput> = emptyList()
 
@@ -150,6 +168,11 @@ internal class ProductionLayers(
             override fun audioListenersFailed(reason: String) = session.audioListenersFailed(reason)
             override fun micListenerReady(port: Int) = session.micListenerReady(port)
             override fun micListenerFailed(reason: String) = session.micListenerFailed(reason)
+            override fun virtualModemSpeakersReady(port: Int) = session.virtualModemSpeakersReady(port)
+            override fun virtualModemSpeakersFailed(reason: String) = session.virtualModemSpeakersFailed(reason)
+            override fun virtualModemMicReady(port: Int) = session.virtualModemMicReady(port)
+            override fun virtualModemMicFailed(reason: String) = session.virtualModemMicFailed(reason)
+            override val virtualModemUplinkActive: Boolean get() = session.virtualModemUplinkActive
             override fun sendMicAudio(data: ByteArray, offset: Int, length: Int, nowMillis: Long) =
                 session.sendMicAudio(data, offset, length, nowMillis)
             override fun sendAudioFocus(change: CarAudioFocus) = session.sendAudioFocus(change)

@@ -94,6 +94,9 @@ class NcmDataPathTest {
         sendTimeoutMs = 100,
         errorBackoffMs = 1,
         maxConsecutiveErrors = 5,
+        // 测试里不要"刚开链路的宽限"和"最短持续时长"，否则 persistentUsbErrorsBringTheLinkDown 要等好几秒。
+        startupGraceMs = 0,
+        minErrorDurationMs = 0,
         joinTimeoutMs = 2000,
     )
     private val carMac = EthernetEndpoint.DEFAULT_CAR_MAC

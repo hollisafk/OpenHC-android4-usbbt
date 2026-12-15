@@ -38,10 +38,26 @@
     <string name="settings_wireless_wired_only">只用数据线连接（默认关）</string>
     <string name="settings_wireless_wired_only_hint">关掉无线投屏，只能插线用：车机不自动连接手机、不开热点，不影响车机连 WiFi 上网。已经连上的无线投屏照常用到断开为止。</string>
     <string name="settings_wireless_wired_only_note">「只用数据线连接」开着时，「自动连接手机」不起作用。</string>
-    <string name="settings_wireless_quick_connect">首页显示「快速连接」（默认开）</string>
-    <string name="settings_wireless_quick_connect_hint">开着时首页在「开始连接」左边多一个「快速连接」，一点就拨上次连成功的那台手机，不用扫码。有的车机（手机蓝牙连上的通知被系统拦掉）拨不通，那就关掉，用「开始连接」扫码连。改完立即生效。</string>
+    <string name="settings_wireless_quick_connect">首页显示「快速回连」（默认开）</string>
+    <string name="settings_wireless_quick_connect_hint">开着时首页在「开始连接」左边多一个「快速回连」，一点就拨上次连成功的那台手机，不用扫码。有的车机（手机蓝牙连上的通知被系统拦掉）拨不通，那就关掉，用「开始连接」扫码连。改完立即生效。</string>
     <string name="settings_wireless_connect_on_bt">自动连接手机（默认开）</string>
     <string name="settings_wireless_connect_on_bt_hint">手机蓝牙连上车机（上车时手机会自动连车机蓝牙），或者打开 OpenHC 时，车机自动去连用无线连成功过的手机，不用扫码。手机热点关着时手机上不用点；开着时手机会问一次要不要关热点。要有悬浮窗权限，比亚迪车机还要在「选择禁止后台启动项」里放行 OpenHC（见下面）。新手机先点「开始无线连接」扫码连一次。</string>
+
+    <!-- 自动连接手机：四种模式（设置页四张卡片） -->
+    <string name="settings_auto_mode">自动连接手机</string>
+    <string name="settings_auto_mode_hint">应用启动、回到前台时按这里选的模式自动连手机，不用扫码。新手机先点「开始连接」扫码连一次。改完立即生效。</string>
+    <string name="settings_auto_mode_auto">自动</string>
+    <string name="settings_auto_mode_auto_ble">按车机能力自动选：这台车机能发 BLE 广播，走「BLE 广播」。</string>
+    <string name="settings_auto_mode_auto_client">按车机能力自动选：这台车机发不了 BLE 广播，走「车机客户端模式」。</string>
+    <string name="settings_auto_mode_auto_note">车机支持 BLE 广播时发广播、等已配对的手机自己连上来；不支持时改为车机主动去拨手机（车机客户端模式）。</string>
+    <string name="settings_auto_mode_client">车机客户端模式</string>
+    <string name="settings_auto_mode_client_text">车机主动去连上次那台手机，不用扫码（默认）。</string>
+    <string name="settings_auto_mode_client_note">应用启动、回到前台，或者手机蓝牙连上车机时，车机主动去拨用无线连成功过的手机（和首页「快速回连」同一个动作）。第一次连要逐个试蓝牙通道，会慢十几秒；连成功一次后记住通道号，之后秒连。</string>
+    <string name="settings_auto_mode_beacon">BLE 广播</string>
+    <string name="settings_auto_mode_beacon_text">车机发广播、开蓝牙监听，等已配对的手机自己连上来。</string>
+    <string name="settings_auto_mode_beacon_note">车机发 BLE 广播，已配对的手机靠近时会自己连上来，有时要在手机上点一下提醒。车机的蓝牙广播被定制 ROM 拦掉时这条路不通，那就改用「车机客户端模式」。</string>
+    <string name="settings_auto_mode_off">关闭</string>
+    <string name="settings_auto_mode_off_text">不自动连，每次都要手动点「开始连接」或「快速回连」。</string>
     <string name="settings_wireless_debug">无线调试（BLE 广播，下次开始等待时生效）</string>
     <string name="settings_wireless_republish">每隔多久换序列号重新发布</string>
     <string name="settings_wireless_republish_off">不重发</string>

@@ -5,7 +5,9 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.util.Log
+import io.github.gcbond.openhc.settings.AppLog
+import io.github.gcbond.openhc.settings.WiredNetworkMode
+import io.github.gcbond.openhc.settings.WiredNetworkPreferences
 import io.github.gcbond.openhc.IdentityLoader
 import io.github.gcbond.openhc.OpenHcApp
 import io.github.gcbond.openhc.platform.net.VpnConsent
@@ -43,7 +45,7 @@ internal class SilentBootWatch(
             wirelessPermissionsGranted = BootStart.wirelessPermissionsGranted(app),
             hotspotSupported = WirelessNetworkPlan.hotspotSupported(Build.VERSION.SDK_INT),
         )
-        Log.i(BootStart.TAG, "收到开机广播（$kind），开机静默连接开着：$route，安卓 API ${Build.VERSION.SDK_INT}")
+        AppLog.i(BootStart.TAG, "收到开机广播（$kind），开机静默连接开着：$route，安卓 API ${Build.VERSION.SDK_INT}")
         if (route.opensUi) return openUi("后台等待缺前提（$route）")
         // 先记一笔：进程之后被收掉的话，设置页至少知道开机广播送到了。
         record(BootOutcome.PENDING)
@@ -66,9 +68,12 @@ internal class SilentBootWatch(
             SilentCheck.PENDING -> handler.postDelayed(::check, SilentConnectPolicy.POLL_MS)
             SilentCheck.OPEN_UI -> openUi("后台等待没建立起来（${snapshotText()}）")
             SilentCheck.WIRED_INSTEAD -> {
-                route = SilentConnectPolicy.wiredRoute(VpnConsent.isGranted(app))
+                route = SilentConnectPolicy.wiredRoute(
+                    vpnGranted = VpnConsent.isGranted(app),
+                    tunOnly = WiredNetworkPreferences(app).mode == WiredNetworkMode.TUN,
+                )
                 if (route.opensUi) return openUi("用不了无线，改等插线也缺前提（$route）")
-                Log.i(BootStart.TAG, "开机静默连接：这台车机用不了无线，改在后台等插线")
+                AppLog.i(BootStart.TAG, "开机静默连接：这台车机用不了无线，改在后台等插线")
                 startWired()
                 startedAt = SystemClock.elapsedRealtime()
                 handler.postDelayed(::check, SilentConnectPolicy.POLL_MS)
@@ -76,7 +81,7 @@ internal class SilentBootWatch(
             SilentCheck.WAITING, SilentCheck.STANDBY -> {
                 done = true
                 SilentConnectPolicy.outcome(route, result)?.let { record(it) }
-                Log.i(BootStart.TAG, "开机静默连接：$result（${snapshotText()}），不打开界面")
+                AppLog.i(BootStart.TAG, "开机静默连接：$result（${snapshotText()}），不打开界面")
                 pending?.finish()
             }
         }
@@ -104,7 +109,7 @@ internal class SilentBootWatch(
     private fun openUi(why: String) {
         done = true
         handler.removeCallbacksAndMessages(null)
-        Log.i(BootStart.TAG, "开机静默连接：$why，改为打开界面")
+        AppLog.i(BootStart.TAG, "开机静默连接：$why，改为打开界面")
         BootLaunchWatch(app, pending).start()
     }
 
@@ -112,7 +117,7 @@ internal class SilentBootWatch(
         try {
             BootStart.saveRecord(app, BootRecord(atMillis, sinceBootMillis, outcome, installStamp))
         } catch (e: RuntimeException) {
-            Log.w(BootStart.TAG, "记录开机结果失败：${e.message}")
+            AppLog.w(BootStart.TAG, "记录开机结果失败：${e.message}")
         }
     }
 }
@@ -140,7 +145,7 @@ internal class ProjectionSurfacer(private val app: OpenHcApp) {
             wirelessAttempt = wireless.attempt,
         ) { BootStart.silentEffective(app) } ?: return
         val overlay = !BootStartPolicy.overlayRequired(Build.VERSION.SDK_INT) || BootStart.canDrawOverlays(app)
-        Log.i(
+        AppLog.i(
             BootStart.TAG,
             "开机静默连接：${if (surface.wireless) "无线" else "有线"}第 ${surface.attempt} 次连接 ${surface.what}，" +
                 "界面不在前台，带到前台${if (overlay) "" else "（没有悬浮窗权限，多半被系统拦下）"}",
@@ -148,7 +153,7 @@ internal class ProjectionSurfacer(private val app: OpenHcApp) {
         try {
             app.startActivity(BootStart.surfaceIntent(app))
         } catch (e: RuntimeException) {
-            Log.w(BootStart.TAG, "带不到前台：${e.javaClass.simpleName}：${e.message}")
+            AppLog.w(BootStart.TAG, "带不到前台：${e.javaClass.simpleName}：${e.message}")
         }
     }
 }

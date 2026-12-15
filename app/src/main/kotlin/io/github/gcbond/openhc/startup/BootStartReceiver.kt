@@ -10,7 +10,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.util.Log
+import io.github.gcbond.openhc.settings.AppLog
 import io.github.gcbond.openhc.MainActivity
 import io.github.gcbond.openhc.OpenHcApp
 
@@ -58,7 +58,7 @@ internal class BootLaunchWatch(
     fun start() {
         val kind = if (BootStartPolicy.isFreshBoot(sinceBootMillis)) "系统刚启动" else "系统已运行 ${sinceBootMillis / 60_000} 分钟"
         val overlay = BootStart.canDrawOverlays(app)
-        Log.i(BootStart.TAG, "收到开机广播（$kind），打开界面；悬浮窗权限：${if (overlay) "有" else "没有"}，安卓 API ${Build.VERSION.SDK_INT}")
+        AppLog.i(BootStart.TAG, "收到开机广播（$kind），打开界面；悬浮窗权限：${if (overlay) "有" else "没有"}，安卓 API ${Build.VERSION.SDK_INT}")
         // 先记一笔：进程之后被收掉的话，设置页至少知道开机广播送到了。
         record(BootOutcome.PENDING)
         application?.registerActivityLifecycleCallbacks(this)
@@ -73,7 +73,7 @@ internal class BootLaunchWatch(
         app.startActivity(BootStart.launchIntent(app))
         true
     } catch (e: RuntimeException) {
-        Log.e(BootStart.TAG, "打开界面失败", e)
+        AppLog.e(BootStart.TAG, "打开界面失败", e)
         false
     }
 
@@ -81,7 +81,7 @@ internal class BootLaunchWatch(
         if (done) return
         if (BootStartPolicy.shouldRetry(inFront, retried)) {
             retried = true
-            Log.w(BootStart.TAG, "界面不在前台（${if (everShown) "打开过、被盖住了" else "没出来"}），再开一次")
+            AppLog.w(BootStart.TAG, "界面不在前台（${if (everShown) "打开过、被盖住了" else "没出来"}），再开一次")
             open()
             handler.postDelayed(::check, BootStartPolicy.CHECK_DELAY_MS)
             return
@@ -95,7 +95,7 @@ internal class BootLaunchWatch(
         handler.removeCallbacksAndMessages(null)
         application?.unregisterActivityLifecycleCallbacks(this)
         record(outcome)
-        Log.i(BootStart.TAG, "开机打开界面的结果：$outcome")
+        AppLog.i(BootStart.TAG, "开机打开界面的结果：$outcome")
         releaseBroadcast()
     }
 
@@ -109,7 +109,7 @@ internal class BootLaunchWatch(
         try {
             BootStart.saveRecord(app, BootRecord(atMillis, sinceBootMillis, outcome, installStamp))
         } catch (e: RuntimeException) {
-            Log.w(BootStart.TAG, "记录开机结果失败：${e.message}")
+            AppLog.w(BootStart.TAG, "记录开机结果失败：${e.message}")
         }
     }
 

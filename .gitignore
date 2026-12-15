@@ -37,3 +37,6 @@ captures/
 
 # 连接参数不进仓库：构建时从本机目录注入（见 app/build.gradle.kts）
 /app/src/main/assets/openhc-identity.json
+
+# 本地并行开发用的 worktree（main 分支在这里检出一份）
+.worktrees/

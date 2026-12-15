@@ -208,6 +208,27 @@ object PlatformCompat {
 
     // ---------------- Display ----------------
 
+    // ---------------- HandlerThread ----------------
+
+    /**
+     * 让 [android.os.HandlerThread] 退出。
+     *
+     * `HandlerThread.quitSafely()` 是 API 18（安卓 4.3）才有；安卓 4.1～4.2 上直接调会
+     * `NoSuchMethodError` 当场闪退（2026-12-03 反馈：安卓 4.2.2 车机必崩）。
+     * 低版本退化成 `quit()`：同样会退出消息循环，区别只是不再处理「延迟到将来」的消息——
+     * 这些线程的收尾消息都是 `post` 立即投递的，所以行为等价。
+     *
+     * 返回是否成功退出（低版本的 `quit()` 无返回值，按「已请求退出」记 true）。
+     */
+    @Suppress("DEPRECATION")
+    fun quitThread(thread: android.os.HandlerThread): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR2) {
+            thread.quitSafely()
+        } else {
+            thread.quit()
+            true
+        }
+
     /**
      * 视图所在的 [Display]。`View.getDisplay` 是 API 17 才有；低版本走 `WindowManager.getDefaultDisplay()`。
      */

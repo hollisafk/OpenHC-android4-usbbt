@@ -125,6 +125,29 @@ class DeviceMessageHandlerTest {
     }
 
     @Test
+    fun virtualModemServicesAreDeclaredAsType256And512() {
+        // 手机 104 实测掩码 0x33f（含 bit8=256、bit9=512）；手机侧只按这两个类型号认车机的通话音频通道。
+        val exchange = DeviceMessageHandler(Synthetic.config(virtualModem = DmsdpConfig.VirtualModem()))
+        val result = exchange.run(hex("e80000033f"))
+        assertEquals(
+            listOf("display1", "virmodemmic1", "virmodemspeaker1"),
+            (result.events.single() as DmsdpEvent.ServicesRequested).answeredServiceIds,
+        )
+        assertEquals(3, result.replies.size)
+        val mic = String(result.replies[1].copyOfRange(1, result.replies[1].size))
+        assertEquals(
+            "{\"deviceId\":\"${Synthetic.SELF_ID}\",\"deviceName\":\"测试车机 Ünï\",\"serviceType\":256," +
+                "\"serviceId\":\"virmodemmic1\",\"properties\":{\"2005\":\"\",\"2004\":\"\",\"2003\":\"\"},\"status\":{}}",
+            mic,
+        )
+        assertTrue(String(result.replies[2].copyOfRange(1, result.replies[2].size)).contains("\"serviceType\":512"))
+        // 只请求 256/512 的位也照样回；没配 virtualModem 时一位都不回。
+        assertEquals(2, exchange.run(hex("e800000300")).replies.size)
+        val plain = DeviceMessageHandler(Synthetic.config())
+        assertTrue(plain.run(hex("e800000300")).replies.isEmpty(), "默认不声明虚拟 Modem")
+    }
+
+    @Test
     fun peerServiceStatusAndDisconnectNotifications() {
         val exchange = DeviceMessageHandler(Synthetic.config())
         val service = "{\"deviceId\":\"${Synthetic.PEER_ID}\",\"serviceType\":8,\"serviceId\":\"remote\",\"properties\":{},\"status\":{}}"

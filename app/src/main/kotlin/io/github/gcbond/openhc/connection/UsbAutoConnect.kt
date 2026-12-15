@@ -3,8 +3,8 @@ package io.github.gcbond.openhc.connection
 import android.content.ComponentName
 import android.content.Context
 import android.content.pm.PackageManager
-import android.util.Log
 import io.github.gcbond.openhc.MainActivity
+import io.github.gcbond.openhc.platform.compat.DiagLog
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -47,9 +47,9 @@ internal object UsbAutoConnect {
         }
         try {
             context.packageManager.setComponentEnabledSetting(component(context), state, PackageManager.DONT_KILL_APP)
-            Log.i(TAG, "插线时不再弹窗：${if (enabled) "开（USB 过滤器已启用）" else "关（USB 过滤器已停用）"}")
+            DiagLog.i(TAG, "插线时不再弹窗：${if (enabled) "开（USB 过滤器已启用）" else "关（USB 过滤器已停用）"}")
         } catch (e: RuntimeException) {
-            Log.e(TAG, "切换 USB 过滤器失败", e)
+            DiagLog.e(TAG, "切换 USB 过滤器失败", e)
         }
         mutableChanges.update { it + 1 }
     }

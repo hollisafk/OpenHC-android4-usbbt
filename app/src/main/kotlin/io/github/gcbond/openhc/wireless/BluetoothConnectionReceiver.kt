@@ -6,7 +6,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.util.Log
+import io.github.gcbond.openhc.settings.AppLog
 import androidx.core.content.IntentCompat
 import io.github.gcbond.openhc.OpenHcApp
 
@@ -54,9 +54,9 @@ class BluetoothConnectionReceiver : BroadcastReceiver() {
                 val pm = context.packageManager
                 if (pm.getComponentEnabledSetting(component) == state) return
                 pm.setComponentEnabledSetting(component, state, PackageManager.DONT_KILL_APP)
-                Log.i(TAG, "蓝牙连上自动连接的系统广播入口：${if (enabled) "启用" else "停用"}")
+                AppLog.i(TAG, "蓝牙连上自动连接的系统广播入口：${if (enabled) "启用" else "停用"}")
             } catch (e: RuntimeException) {
-                Log.w(TAG, "改不了蓝牙广播入口的启用状态：${e.message}")
+                AppLog.w(TAG, "改不了蓝牙广播入口的启用状态：${e.message}")
             }
         }
     }

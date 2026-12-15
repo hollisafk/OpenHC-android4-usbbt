@@ -69,4 +69,19 @@ class HuaweiPhoneTest {
         val noIdle = ncm().let { d -> d.copy(interfaces = d.interfaces.filter { it.index != 1 }) }
         assertNull(assertNotNull(NcmInterfaces.select(noIdle)).dataIdle, "没有备用 0 时照样能用")
     }
+
+    /**
+     * 安卓 4.x 上没有 `getAlternateSetting`，备用设置号只能按描述符顺序数。
+     * 数错就会把数据口切到「没有端点的备用 0」，bulkTransfer 一直返回 -1（4.2 车机上实测）。
+     */
+    @Test
+    fun derivesAlternateSettingsFromDescriptorOrder() {
+        // 实测的 NCM 组成：接口 0 只有备用 0；接口 1 有备用 0（无端点）和备用 1（带批量端点）。
+        assertEquals(listOf(0, 0, 1), AlternateSettings.derive(listOf(0, 1, 1)))
+        // 普通状态（MTP + 存储）每个接口只有一个备用设置。
+        assertEquals(listOf(0, 0), AlternateSettings.derive(listOf(0, 1)))
+        // 三个备用设置的接口要数到 2。
+        assertEquals(listOf(0, 0, 1, 2, 0), AlternateSettings.derive(listOf(0, 1, 1, 1, 2)))
+        assertEquals(emptyList(), AlternateSettings.derive(emptyList()))
+    }
 }

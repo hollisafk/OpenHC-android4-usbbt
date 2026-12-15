@@ -9,12 +9,13 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
-import android.util.Log
 import android.view.Choreographer
 import android.view.Surface
 import io.github.gcbond.openhc.core.common.MalformedMessageException
 import io.github.gcbond.openhc.core.hisight.AccessUnit
 import io.github.gcbond.openhc.core.hisight.AccessUnitSink
+import io.github.gcbond.openhc.platform.compat.DiagLog
+import io.github.gcbond.openhc.platform.compat.PlatformCompat
 import java.io.Closeable
 import java.io.IOException
 import java.nio.ByteBuffer
@@ -152,12 +153,28 @@ class VideoDecoder @JvmOverloads constructor(
          * 按屏幕刷新的节拍送显（类注释「上屏节拍」），false 是立即送显。运行中可以用 [VideoDecoder.framePacing] 切换。
          */
         val framePacing: Boolean = true,
+        /**
+         * 挑哪一类解码器：硬件优先（默认）或只用软件。硬件解不动时（帧率上不去、延迟越积越高、
+         * 甚至把连接拖断），换成软件解码器通常更稳，见 [DecoderCatalog.Mode]。
+         */
+        val decodeMode: DecoderCatalog.Mode = DecoderCatalog.Mode.AUTO,
+        /**
+         * 送帧队列最多存几帧（[VideoDecoder.queueAccessUnit] 在非解码线程上调用时先进队列）。
+         *
+         * 为什么要有队列：`queueInputBuffer` 是同步的，解码器的输入缓冲被占满时它要等解码器腾出缓冲才返回
+         * （实测 rk3399 硬解 1080p 时一次能卡几秒，内核日志连刷 `stream list full wait`）。送帧是在协议线程上做的，
+         * 卡在这里就等于协议线程停摆：读帧、推进协议栈、回 RTSP 保活全停，手机等不到应答就 TEARDOWN，连接自己断开。
+         * 有了队列，协议线程只做复制和入队，真正送进解码器在解码线程上做。
+         * 队列满说明解码器长期跟不上，丢掉整队、等下一个关键帧重新接（继续排队只会让延迟越积越大）。
+         */
+        val maxQueuedFrames: Int = 8,
     ) {
         init {
             require(statsIntervalMs > 0) { "statsIntervalMs 必须是正数" }
             require(statsLogEvery >= 0) { "statsLogEvery 不能是负数" }
             require(stallTimeoutMs > 0) { "stallTimeoutMs 必须是正数" }
             require(cacheMaxBytes > 0 && cacheMaxFrames > 0) { "缓存上限必须是正数" }
+            require(maxQueuedFrames > 0) { "送帧队列上限必须是正数" }
         }
     }
 
@@ -242,6 +259,15 @@ class VideoDecoder @JvmOverloads constructor(
     // ---------------------------------------------------------------- 送帧线程独占
 
     private val scan = AccessUnitScan()
+
+    /**
+     * 非解码线程送来的帧（协议线程上收到的视频）：先复制进这个队列，由解码线程取出再送进解码器。
+     * 这样协议线程不会被 `queueInputBuffer` 阻塞，见 [Options.maxQueuedFrames]。
+     */
+    private val queueLock = Any()
+    private val queuedFrames = ArrayDeque<QueuedFrame>()
+    private val queuedOverflow = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val queueOverflowHinted = java.util.concurrent.atomic.AtomicBoolean(false)
 
     /** 最近一帧到达的时间（毫秒，任意线程可读），还没收到过为 -1。 */
     @Volatile
@@ -355,7 +381,7 @@ class VideoDecoder @JvmOverloads constructor(
      */
     fun prepare(width: Int, height: Int, fps: Int) {
         lock.withLock { if (fps > 0) hintFps = fps }
-        if (width > 0 && height > 0) handler.post { DecoderCatalog.candidates(width, height) }
+        if (width > 0 && height > 0) handler.post { DecoderCatalog.candidates(width, height, options.decodeMode) }
     }
 
     /**
@@ -368,7 +394,7 @@ class VideoDecoder @JvmOverloads constructor(
         displayTiming = timing
         handler.post {
             vsyncGrid.setNominalPeriod(timing?.refreshPeriodNs ?: 0)
-            Log.i(TAG, "屏幕刷新时序：${timing ?: "不知道"}")
+            DiagLog.i(TAG, "屏幕刷新时序：${timing ?: "不知道"}")
         }
     }
 
@@ -392,7 +418,7 @@ class VideoDecoder @JvmOverloads constructor(
                 if (switchOutputLocked(c, target)) {
                     outputOnPlaceholder = false
                     closePlaceholderLocked()
-                    Log.i(TAG, "输出切回视图 Surface")
+                    DiagLog.i(TAG, "输出切回视图 Surface")
                     scheduleReplayLocked(c)
                 } else {
                     teardownLocked(ResyncReason.SURFACE_LOST)
@@ -406,7 +432,7 @@ class VideoDecoder @JvmOverloads constructor(
                     // 先标记再切：切换过程中出的帧直接还给解码器，不往占位 Surface 上送。
                     outputOnPlaceholder = true
                     if (switchOutputLocked(c, placeholderSurface)) {
-                        Log.i(TAG, "没有视图 Surface，输出切到占位 Surface，继续解码")
+                        DiagLog.i(TAG, "没有视图 Surface，输出切到占位 Surface，继续解码")
                         return
                     }
                 }
@@ -424,6 +450,9 @@ class VideoDecoder @JvmOverloads constructor(
      * 送一帧 Annex-B 数据（[onAccessUnit] 的通用版本）。只在调用期间读 [data]（要留的部分复制进缓存），不保留引用；
      * 返回 true 表示收下了：已经送进解码器，或者在缓存里排队等输入缓冲。不等输入缓冲，除了参数越界不会抛异常：
      * 解码器出的问题都在内部恢复，不打断送帧线程。
+     *
+     * 不在解码线程上调用时，帧先复制进送帧队列（上限 [Options.maxQueuedFrames]），由解码线程取出再送，
+     * 调用方（协议线程）不会被 `queueInputBuffer` 阻塞——见 [Options.maxQueuedFrames]。
      * [streamPtsUs] 是码流里的显示时间戳（微秒），只在 [Options.useStreamTimestamps] 打开时使用，负数表示没有。
      * [afterGap]：这一帧之前码流断过档（[ResyncReason.STREAM_GAP]）。
      */
@@ -433,20 +462,130 @@ class VideoDecoder @JvmOverloads constructor(
         if (closed) return false
         lastArrivalMs = now()
         stats.onInput()
+        if (Looper.myLooper() === thread.looper) return feedNow(data, offset, length, streamPtsUs, afterGap)
+        return enqueue(data, offset, length, streamPtsUs, afterGap)
+    }
+
+    /**
+     * 不在解码线程上：复制进队列，让解码线程去送。队列满了整队作废（解码器长期跟不上，继续排队只会让延迟越积越大），
+     * 并且要求从下一个关键帧接上——参考帧已经断了，接着解会花屏。
+     */
+    private fun enqueue(data: ByteArray, offset: Int, length: Int, streamPtsUs: Long, afterGap: Boolean): Boolean {
+        val frame = QueuedFrame.obtain(length)
+        System.arraycopy(data, offset, frame.data, 0, length)
+        frame.streamPtsUs = streamPtsUs
+        frame.afterGap = afterGap
+        val overflow: Int
+        synchronized(queueLock) {
+            if (closed) {
+                frame.release()
+                return false
+            }
+            if (queuedFrames.size >= options.maxQueuedFrames) {
+                overflow = queuedFrames.size
+                // 整队作废的缓冲还回池里，别把池子里的复用额度耗光。
+                while (true) {
+                    val old = queuedFrames.pollFirst() ?: break
+                    old.release()
+                }
+                queuedOverflow.set(true)
+            } else {
+                overflow = 0
+                queuedFrames.addLast(frame)
+            }
+        }
+        if (overflow > 0) {
+            // 队列满了：这一帧也一起丢，等关键帧。解码线程上的 feed 会看到 queuedOverflow。
+            frame.release()
+            stats.onDropped(overflow + 1)
+            DiagLog.w(TAG, "送帧队列满了（${options.maxQueuedFrames} 帧），作废 $overflow 帧，等下一个关键帧")
+            if (queueOverflowHinted.compareAndSet(false, true)) {
+                DiagLog.w(
+                    TAG,
+                    "解码器跟不上送帧速度：画面会越来越不跟手，严重时会拖断连接。" +
+                        "把设置里的「画面流畅度」降到 30 帧，或把「解码方式」改成软件解码，通常能恢复。",
+                )
+            }
+            return false
+        }
+        handler.post(drainQueue)
+        return true
+    }
+
+    /** 解码线程：把队列里的帧依次送进解码器。送完为止，不在队列里等。 */
+    private val drainQueue = object : Runnable {
+        override fun run() {
+            while (true) {
+                val frame = synchronized(queueLock) {
+                    if (closed) return
+                    queuedFrames.pollFirst()
+                } ?: return
+                try {
+                    feedNow(frame.data, 0, frame.length, frame.streamPtsUs, frame.afterGap)
+                } catch (e: RuntimeException) {
+                    DiagLog.w(TAG, "送队列里的帧时出错", e)
+                }
+                frame.release()
+            }
+        }
+    }
+
+    /** 真的送进解码器（解码线程上，或者调用方本来就在解码线程上）。 */
+    private fun feedNow(data: ByteArray, offset: Int, length: Int, streamPtsUs: Long, afterGap: Boolean): Boolean {
         scan.scan(data, offset, length)
         if (scan.sliceCount > 0) stats.onArrival(System.nanoTime(), streamPtsUs)
+        // 队列溢出过：参考帧断了，从关键帧重新接（关键帧之前的一律丢）。
+        val gap = afterGap || consumeQueueOverflow()
         return try {
-            lock.withLock { !closed && feedLocked(data, offset, length, streamPtsUs, afterGap) }
+            lock.withLock { !closed && feedLocked(data, offset, length, streamPtsUs, gap) }
         } catch (e: RuntimeException) {
-            Log.w(TAG, "送帧时出现意外异常，释放解码器", e)
+            DiagLog.w(TAG, "送帧时出现意外异常，释放解码器", e)
             lock.withLock { if (!closed) teardownLocked(ResyncReason.DECODER_ERROR) }
             stats.onDropped()
             false
         }
     }
 
+    private fun consumeQueueOverflow(): Boolean = queuedOverflow.getAndSet(false)
+
+    /** 送帧队列里的一个帧（数据复制出来了，可以离开原缓冲）。 */
+    private class QueuedFrame(private var buffer: ByteArray, val length: Int) {
+        val data: ByteArray get() = buffer
+        var streamPtsUs: Long = -1
+        var afterGap: Boolean = false
+
+        /** 还给缓冲池，免得每帧分配。 */
+        fun release() {
+            recycle(buffer)
+        }
+
+        companion object {
+            /** 复用 2MB 以内的缓冲（1080p 一帧通常远小于这个）。 */
+            private const val MAX_POOLED = 2 * 1024 * 1024
+            private val pool = java.util.concurrent.ConcurrentLinkedQueue<ByteArray>()
+
+            fun obtain(length: Int): QueuedFrame {
+                var buffer = pool.poll()
+                while (buffer != null && buffer.size < length) buffer = pool.poll()
+                return QueuedFrame(buffer ?: ByteArray(length), length)
+            }
+
+            private fun recycle(buffer: ByteArray) {
+                if (buffer.size <= MAX_POOLED) pool.offer(buffer)
+            }
+        }
+    }
+
     /** 换一路新码流（例如重新协商之后）：释放解码器，忘掉记下的参数集，等下一个关键帧。 */
     fun reset() {
+        synchronized(queueLock) {
+            while (true) {
+                val old = queuedFrames.pollFirst() ?: break
+                old.release()
+            }
+        }
+        queuedOverflow.set(false)
+        queueOverflowHinted.set(false)
         lock.withLock {
             if (closed) return
             teardownLocked(null)
@@ -466,16 +605,17 @@ class VideoDecoder @JvmOverloads constructor(
             viewSurface = null
         }
         handler.removeCallbacksAndMessages(null)
+        synchronized(queueLock) {
+            while (true) {
+                val old = queuedFrames.pollFirst() ?: break
+                old.release()
+            }
+        }
         // 刷新回调登记在解码线程的 Choreographer 上，也在那个线程上撤掉（退出前会执行已经到时的消息）。
         handler.post { choreographer?.removeFrameCallback(vsyncCallback) }
-        // quitSafely 是 API 18 才有；安卓 4.1 上用 quit()。
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR2) {
-            thread.quitSafely()
-        } else {
-            @Suppress("DEPRECATION")
-            thread.quit()
-        }
-        Log.i(TAG, "视频解码器已关闭")
+        // quitSafely 是 API 18 才有；低版本在 PlatformCompat 里退化成 quit()。
+        PlatformCompat.quitThread(thread)
+        DiagLog.i(TAG, "视频解码器已关闭")
     }
 
     // ---------------------------------------------------------------- 送帧
@@ -488,12 +628,12 @@ class VideoDecoder @JvmOverloads constructor(
             if (scan.spsStart >= 0) params.updateSps(data, scan.spsStart, scan.spsEnd)
             for (i in 0 until scan.ppsCount) params.updatePps(data, scan.ppsStart(i), scan.ppsEnd(i))
         } catch (e: MalformedMessageException) {
-            Log.w(TAG, "参数集格式不对：${e.message}")
+            DiagLog.w(TAG, "参数集格式不对：${e.message}")
             return drop(ResyncReason.BAD_STREAM)
         }
         if (scan.hasBSlice && !sawBSlice) {
             sawBSlice = true
-            Log.i(TAG, "码流里有 B 条带")
+            DiagLog.i(TAG, "码流里有 B 条带")
         }
         // 只有 SEI、AUD 之类的帧不送进解码器。
         if (scan.sliceCount == 0 && !scan.isParameterSetsOnly) return false
@@ -507,7 +647,7 @@ class VideoDecoder @JvmOverloads constructor(
             // SPS 已经声明不需要重排时，B 条带也是按显示顺序来的，不用换。
             val reorderUnsafe = codecDecodeOrder && sawBSlice && !known.reorderFree
             if (formatChanged || reorderUnsafe) {
-                Log.i(
+                DiagLog.i(
                     TAG,
                     if (formatChanged) {
                         "码流格式变了：${known.width}x${known.height} → ${latest.width}x${latest.height}"
@@ -527,7 +667,7 @@ class VideoDecoder @JvmOverloads constructor(
         if (codec == null) {
             val sps = params.sps
             if (sps == null || !params.isComplete) {
-                Log.w(TAG, "关键帧之前没收到完整的 SPS/PPS，继续等")
+                DiagLog.w(TAG, "关键帧之前没收到完整的 SPS/PPS，继续等")
                 return drop(null)
             }
             if (!configureLocked(sps)) return drop(null)
@@ -539,10 +679,10 @@ class VideoDecoder @JvmOverloads constructor(
         when (cache.append(data, offset, length, scan.isParameterSetsOnly, nowMs, streamPtsUs)) {
             FrameCache.REJECTED -> {
                 // 已经送进去和排在前面的帧照样送：解码器的参考帧还是对的，只是这一帧以后的接不上了。
-                Log.w(TAG, "解码器迟迟不收帧，${cache.pendingEntries} 帧在等输入缓冲，缓存放不下了")
+                DiagLog.w(TAG, "解码器迟迟不收帧，${cache.pendingEntries} 帧在等输入缓冲，缓存放不下了")
                 return drop(ResyncReason.INPUT_TIMEOUT)
             }
-            FrameCache.APPENDED_HISTORY_DROPPED -> Log.i(
+            FrameCache.APPENDED_HISTORY_DROPPED -> DiagLog.i(
                 TAG,
                 "缓存超过上限（${options.cacheMaxFrames} 帧 / ${options.cacheMaxBytes / 1024} KiB），作废：" +
                     "到下一个关键帧之前，切回投屏画面时不能重放，只能等手机发新帧",
@@ -557,7 +697,7 @@ class VideoDecoder @JvmOverloads constructor(
         val lost = cache.startChain()
         if (lost > 0) {
             stats.onDropped(lost)
-            Log.i(TAG, "关键帧到了，还没送进解码器的 $lost 帧作废")
+            DiagLog.i(TAG, "关键帧到了，还没送进解码器的 $lost 帧作废")
         }
         // 解码器手里已经有这份参数集，所以记为已送，只在重放时先送它：flush 后有的解码器要重新给参数集，
         // 这一段中途换过参数集时也不会拿新的去解前面的帧。
@@ -598,7 +738,7 @@ class VideoDecoder @JvmOverloads constructor(
             null
         }
         if (buffer == null) {
-            Log.w(TAG, "输入缓冲 $index 已经失效，跳过")
+            DiagLog.w(TAG, "输入缓冲 $index 已经失效，跳过")
             return true
         }
         try {
@@ -614,14 +754,14 @@ class VideoDecoder @JvmOverloads constructor(
             if (replay && !config) replays.onQueued(ptsUs, seq == cache.replayLastSeq)
             c.queueInputBuffer(index, 0, length, ptsUs, if (config) MediaCodec.BUFFER_FLAG_CODEC_CONFIG else 0)
         } catch (e: RuntimeException) {
-            Log.w(TAG, "送入解码器失败，换解码器", e)
+            DiagLog.w(TAG, "送入解码器失败，换解码器", e)
             retireLocked(c, ResyncReason.DECODER_ERROR)
             return false
         }
         val nowMs = now()
         if (!replay && !config && freshFedByCodec < LOG_FIRST_FEEDS) {
             freshFedByCodec++
-            Log.i(TAG, "解码器收下第 $freshFedByCodec 帧：到达后等了 ${nowMs - cache.arrivalMs(seq)}ms")
+            DiagLog.i(TAG, "解码器收下第 $freshFedByCodec 帧：到达后等了 ${nowMs - cache.arrivalMs(seq)}ms")
         }
         cache.markFed(nowMs)
         if (!config) {
@@ -655,18 +795,18 @@ class VideoDecoder @JvmOverloads constructor(
         // 上一次重放刚 flush、还没重新开始：它的帧接下来就画到现在这个 Surface 上，不用再来一次。
         if (flushing) return
         if (freshFramesShown != shownMark) {
-            Log.i(TAG, "切回后手机已经发来新画面，不用重放")
+            DiagLog.i(TAG, "切回后手机已经发来新画面，不用重放")
             return
         }
         val frames = cache.replayableFrames
         if (frames <= 0) {
-            Log.i(TAG, if (frames < 0) "缓存超过上限已作废，不能重放，等手机发新帧" else "缓存里没有送过的帧，不用重放")
+            DiagLog.i(TAG, if (frames < 0) "缓存超过上限已作废，不能重放，等手机发新帧" else "缓存里没有送过的帧，不用重放")
             return
         }
         try {
             c.flush()
         } catch (e: RuntimeException) {
-            Log.w(TAG, "重放前 flush 失败，释放解码器", e)
+            DiagLog.w(TAG, "重放前 flush 失败，释放解码器", e)
             teardownLocked(ResyncReason.DECODER_ERROR)
             return
         }
@@ -681,7 +821,7 @@ class VideoDecoder @JvmOverloads constructor(
         cache.rewind(now())
         replayStartedMs = now()
         replayFrames = frames
-        Log.i(TAG, "从关键帧起重放缓存里的 $frames 帧，只上屏最后一帧")
+        DiagLog.i(TAG, "从关键帧起重放缓存里的 $frames 帧，只上屏最后一帧")
         // 排在 flush 之前已经发出来的回调后面：那些回调执行时 flushing 还是 true，会被丢掉。
         handler.post { lock.withLock { resumeAfterFlushLocked(c) } }
     }
@@ -692,7 +832,7 @@ class VideoDecoder @JvmOverloads constructor(
         try {
             c.start()
         } catch (e: RuntimeException) {
-            Log.w(TAG, "flush 后重新开始失败，释放解码器", e)
+            DiagLog.w(TAG, "flush 后重新开始失败，释放解码器", e)
             teardownLocked(ResyncReason.DECODER_ERROR)
         }
     }
@@ -706,7 +846,7 @@ class VideoDecoder @JvmOverloads constructor(
         }
         if (!presenter.holding) return
         val visible = !outputOnPlaceholder
-        Log.i(TAG, "重放的最后一帧 ${DecoderTiming.REPLAY_HOLD_MS}ms 没出来（解码器可能扣着它），先上屏最近交出的一帧")
+        DiagLog.i(TAG, "重放的最后一帧 ${DecoderTiming.REPLAY_HOLD_MS}ms 没出来（解码器可能扣着它），先上屏最近交出的一帧")
         presenter.onIdle(visible)
     }
 
@@ -815,7 +955,7 @@ class VideoDecoder @JvmOverloads constructor(
             Choreographer.getInstance().also { choreographer = it }
         } catch (e: RuntimeException) {
             choreographerUnavailable = true
-            Log.w(TAG, "拿不到 Choreographer，不按节拍送显：${e.message}")
+            DiagLog.w(TAG, "拿不到 Choreographer，不按节拍送显：${e.message}")
             return
         }
         ch.postFrameCallback(vsyncCallback)
@@ -831,7 +971,7 @@ class VideoDecoder @JvmOverloads constructor(
         val now = System.nanoTime()
         if (!gridLogged && vsyncGrid.isUsable(now)) {
             gridLogged = true
-            Log.i(TAG, "拿到刷新节拍：周期 ${vsyncGrid.periodNs}ns，送显提前量 ${deadlineNs()}ns，上屏节拍${if (framePacing) "开" else "关"}")
+            DiagLog.i(TAG, "拿到刷新节拍：周期 ${vsyncGrid.periodNs}ns，送显提前量 ${deadlineNs()}ns，上屏节拍${if (framePacing) "开" else "关"}")
         }
         if (now - lastShowNs < VSYNC_IDLE_NS) requestVsync()
     }
@@ -855,8 +995,15 @@ class VideoDecoder @JvmOverloads constructor(
         val decodeOrder = sps.reorderFree || !sawBSlice
         val inputSize = maxOf(maxInputSize, sps.codedWidth * sps.codedHeight, MIN_INPUT_SIZE)
         val candidates: List<DecoderCatalog.Candidate?> =
-            DecoderCatalog.candidates(sps.width, sps.height).ifEmpty { listOf(null) }
-        for (candidate in candidates) {
+            DecoderCatalog.candidates(sps.width, sps.height, options.decodeMode).ifEmpty { listOf(null) }
+        // 选了软件解码、而软件解码器一个都配不起来时，退回硬件优先：出画面比死守设置重要。
+        val fallback: List<DecoderCatalog.Candidate?> =
+            if (options.decodeMode == DecoderCatalog.Mode.AUTO) {
+                emptyList()
+            } else {
+                DecoderCatalog.candidates(sps.width, sps.height, DecoderCatalog.Mode.AUTO).ifEmpty { listOf(null) }
+            }
+        for (candidate in candidates + fallback) {
             val vendorKeys = if (options.vendorLowLatency && candidate != null) {
                 VendorLowLatency.keys(candidate.name, decodeOrder)
             } else {
@@ -873,7 +1020,7 @@ class VideoDecoder @JvmOverloads constructor(
                 releaseQuietly(c)
             }
         }
-        Log.e(TAG, "没有能用的 H.264 解码器（${sps.width}x${sps.height}）")
+        DiagLog.e(TAG, "没有能用的 H.264 解码器（${sps.width}x${sps.height}）")
         // placeholder 只在 API 19+ 才建得出来（见 placeholderLocked），低版本这里恒为 null。
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT && placeholder?.surface === surface) {
             closePlaceholderLocked()
@@ -891,10 +1038,10 @@ class VideoDecoder @JvmOverloads constructor(
             MediaCodec.createDecoderByType(DecoderCatalog.MIME)
         }
     } catch (e: IOException) {
-        Log.w(TAG, "建不了解码器 ${candidate?.name ?: DecoderCatalog.MIME}：${e.message}")
+        DiagLog.w(TAG, "建不了解码器 ${candidate?.name ?: DecoderCatalog.MIME}：${e.message}")
         null
     } catch (e: RuntimeException) {
-        Log.w(TAG, "建不了解码器 ${candidate?.name ?: DecoderCatalog.MIME}：${e.message}")
+        DiagLog.w(TAG, "建不了解码器 ${candidate?.name ?: DecoderCatalog.MIME}：${e.message}")
         null
     }
 
@@ -915,7 +1062,7 @@ class VideoDecoder @JvmOverloads constructor(
                     renderListener?.let { c.setOnFrameRenderedListener(it, handler) }
                 } catch (e: RuntimeException) {
                     // 上屏回调只用于统计，注册不上就不统计上屏帧数，不影响解码。
-                    Log.w(TAG, "解码器 ${io.github.gcbond.openhc.platform.compat.PlatformCompat.codecName(c)} 不支持上屏回调：${e.message}")
+                    DiagLog.w(TAG, "解码器 ${io.github.gcbond.openhc.platform.compat.PlatformCompat.codecName(c)} 不支持上屏回调：${e.message}")
                 }
             }
         }
@@ -923,7 +1070,7 @@ class VideoDecoder @JvmOverloads constructor(
         c.start()
         true
     } catch (e: RuntimeException) {
-        Log.w(TAG, "解码器 ${io.github.gcbond.openhc.platform.compat.PlatformCompat.codecName(c)} 配置失败（档位 $tier）：${e.message}")
+        DiagLog.w(TAG, "解码器 ${io.github.gcbond.openhc.platform.compat.PlatformCompat.codecName(c)} 配置失败（档位 $tier）：${e.message}")
         false
     }
 
@@ -1009,7 +1156,7 @@ class VideoDecoder @JvmOverloads constructor(
         firstInputSeen = false
         freshFedByCodec = 0
         stats.onDecoderReset(installedAtMs)
-        Log.i(
+        DiagLog.i(
             TAG,
             "解码器 ${io.github.gcbond.openhc.platform.compat.PlatformCompat.codecName(c)} 已启动：${sps.width}x${sps.height}，profile ${sps.profileIdc}，档位 $tier，" +
                 "按解码顺序输出=$decodeOrder，输出到${if (outputOnPlaceholder) "占位 Surface" else "视图 Surface"}，" +
@@ -1023,7 +1170,7 @@ class VideoDecoder @JvmOverloads constructor(
     /** 释放当前解码器（没有就什么都不做），缓存作废，之后丢帧等关键帧；[reason] 为 null 时不通知。 */
     private fun teardownLocked(reason: ResyncReason?) {
         val released = releaseCodecLocked()
-        if (released != null) Log.i(TAG, "解码器已释放" + (reason?.let { "（$it）" } ?: ""))
+        if (released != null) DiagLog.i(TAG, "解码器已释放" + (reason?.let { "（$it）" } ?: ""))
         val lost = cache.clear()
         if (lost > 0) stats.onDropped(lost)
         requireSyncLocked(reason)
@@ -1060,12 +1207,12 @@ class VideoDecoder @JvmOverloads constructor(
     private fun growInputLocked(c: MediaCodec, length: Int, capacity: Int) {
         if (codec !== c || retiringCodec === c) return
         if (maxInputSize >= length) {
-            Log.w(TAG, "一帧 $length 字节，输入缓冲只有 $capacity 字节，已经要过 $maxInputSize 字节，不再重建")
+            DiagLog.w(TAG, "一帧 $length 字节，输入缓冲只有 $capacity 字节，已经要过 $maxInputSize 字节，不再重建")
             retireLocked(c, ResyncReason.INPUT_TOO_LARGE)
             return
         }
         val grown = grownInputSize(length)
-        Log.w(TAG, "一帧 $length 字节，超过输入缓冲 $capacity 字节，按 $grown 字节重建解码器")
+        DiagLog.w(TAG, "一帧 $length 字节，超过输入缓冲 $capacity 字节，按 $grown 字节重建解码器")
         maxInputSize = grown
         retiringCodec = c
         handler.post { lock.withLock { if (codec === c) rebuildFromCacheLocked(length) } }
@@ -1087,7 +1234,7 @@ class VideoDecoder @JvmOverloads constructor(
         val frames = cache.rewind(now())
         replayStartedMs = now()
         replayFrames = frames
-        Log.i(TAG, "新解码器从关键帧起补送缓存：先重放 $frames 帧（只上屏最后一帧），再接着送 ${cache.pendingEntries} 个条目里剩下的")
+        DiagLog.i(TAG, "新解码器从关键帧起补送缓存：先重放 $frames 帧（只上屏最后一帧），再接着送 ${cache.pendingEntries} 个条目里剩下的")
     }
 
     private fun requireSyncLocked(reason: ResyncReason?) {
@@ -1097,7 +1244,7 @@ class VideoDecoder @JvmOverloads constructor(
         }
         if (reason != null && !waitNotified) {
             waitNotified = true
-            Log.i(TAG, "丢帧等关键帧：$reason")
+            DiagLog.i(TAG, "丢帧等关键帧：$reason")
             notifyListener { onKeyFrameNeeded(reason) }
         }
     }
@@ -1130,7 +1277,7 @@ class VideoDecoder @JvmOverloads constructor(
             placeholder = reader
             reader.surface
         } catch (e: RuntimeException) {
-            Log.w(TAG, "建不了占位 Surface：${e.message}")
+            DiagLog.w(TAG, "建不了占位 Surface：${e.message}")
             null
         }
     }
@@ -1153,7 +1300,7 @@ class VideoDecoder @JvmOverloads constructor(
             c.setOutputSurface(target)
             true
         } catch (e: RuntimeException) {
-            Log.w(TAG, "切换输出 Surface 失败：${e.message}")
+            DiagLog.w(TAG, "切换输出 Surface 失败：${e.message}")
             false
         }
     }
@@ -1167,7 +1314,7 @@ class VideoDecoder @JvmOverloads constructor(
         try {
             c.release()
         } catch (e: RuntimeException) {
-            Log.w(TAG, "释放解码器失败：${e.message}")
+            DiagLog.w(TAG, "释放解码器失败：${e.message}")
         }
     }
 
@@ -1225,7 +1372,7 @@ class VideoDecoder @JvmOverloads constructor(
             if (c !== codec || flushing) return
             if (!firstInputSeen) {
                 firstInputSeen = true
-                Log.i(TAG, "解码器启动后 ${now() - installedAtMs}ms 给出第一个输入缓冲")
+                DiagLog.i(TAG, "解码器启动后 ${now() - installedAtMs}ms 给出第一个输入缓冲")
             }
             freeInputs.addLast(index)
             pumpLocked()
@@ -1258,7 +1405,7 @@ class VideoDecoder @JvmOverloads constructor(
                 }
                 ReplayTracker.REPLAY_LAST -> {
                     stats.onReplayDecoded()
-                    Log.i(
+                    DiagLog.i(
                         TAG,
                         "重放完成：最后一帧${if (visible) "已上屏" else "没上屏（视图 Surface 已经没了）"}，" +
                             "重放 $replayFrames 帧用时 ${now() - replayStartedMs}ms",
@@ -1283,18 +1430,18 @@ class VideoDecoder @JvmOverloads constructor(
             } catch (e: RuntimeException) {
                 null
             }
-            Log.i(TAG, "解码器输出格式：$format")
+            DiagLog.i(TAG, "解码器输出格式：$format")
             if (size != null && size.first > 0 && size.second > 0) updateVideoSize(size.first, size.second)
         }
 
     private fun onCodecError(c: MediaCodec, e: MediaCodec.CodecException) {
             // isTransient / isRecoverable 是 API 21 才有；低版本按「不可恢复」处理（换解码器重来最稳）。
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && e.isTransient) {
-                Log.w(TAG, "解码器暂时性错误，继续：${io.github.gcbond.openhc.platform.compat.PlatformCompat.codecErrorDetail(e)}")
+                DiagLog.w(TAG, "解码器暂时性错误，继续：${io.github.gcbond.openhc.platform.compat.PlatformCompat.codecErrorDetail(e)}")
                 return
             }
             val recoverable = Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && e.isRecoverable
-            Log.w(TAG, "解码器出错（可恢复=$recoverable）：${io.github.gcbond.openhc.platform.compat.PlatformCompat.codecErrorDetail(e)}")
+            DiagLog.w(TAG, "解码器出错（可恢复=$recoverable）：${io.github.gcbond.openhc.platform.compat.PlatformCompat.codecErrorDetail(e)}")
             // 不在 MediaCodec 的回调里直接释放它，排到回调返回之后。
             lock.withLock { retireLocked(c, ResyncReason.DECODER_ERROR) }
     }
@@ -1310,11 +1457,11 @@ class VideoDecoder @JvmOverloads constructor(
                 val waitStart = stats.outputWaitStartMs
                 when (DecoderTiming.stall(now, inputs, waitStart, inputWaitMs, options.stallTimeoutMs)) {
                     DecoderTiming.Stall.NO_OUTPUT -> {
-                        Log.w(TAG, "解码器收了 $inputs 帧、${now - waitStart}ms 没有出帧，判为卡死")
+                        DiagLog.w(TAG, "解码器收了 $inputs 帧、${now - waitStart}ms 没有出帧，判为卡死")
                         teardownLocked(ResyncReason.DECODER_STALLED)
                     }
                     DecoderTiming.Stall.NO_INPUT -> {
-                        Log.w(TAG, "${cache.pendingEntries} 帧在等输入缓冲，解码器 ${inputWaitMs}ms 一个都没给，判为卡死")
+                        DiagLog.w(TAG, "${cache.pendingEntries} 帧在等输入缓冲，解码器 ${inputWaitMs}ms 一个都没给，判为卡死")
                         teardownLocked(ResyncReason.DECODER_STALLED)
                     }
                     DecoderTiming.Stall.NONE -> Unit
@@ -1328,12 +1475,12 @@ class VideoDecoder @JvmOverloads constructor(
         lastStats = snapshot
         if (options.statsLogEvery > 0 && ++ticksSinceLog >= options.statsLogEvery) {
             ticksSinceLog = 0
-            Log.i(TAG, snapshot.toString())
+            DiagLog.i(TAG, snapshot.toString())
         }
         try {
             listener.onStats(snapshot)
         } catch (e: RuntimeException) {
-            Log.e(TAG, "统计回调出错", e)
+            DiagLog.e(TAG, "统计回调出错", e)
         }
     }
 
@@ -1344,7 +1491,7 @@ class VideoDecoder @JvmOverloads constructor(
         try {
             listener.onVideoSizeChanged(width, height)
         } catch (e: RuntimeException) {
-            Log.e(TAG, "尺寸回调出错", e)
+            DiagLog.e(TAG, "尺寸回调出错", e)
         }
     }
 
@@ -1354,7 +1501,7 @@ class VideoDecoder @JvmOverloads constructor(
             try {
                 listener.call()
             } catch (e: RuntimeException) {
-                Log.e(TAG, "回调出错", e)
+                DiagLog.e(TAG, "回调出错", e)
             }
         }
     }

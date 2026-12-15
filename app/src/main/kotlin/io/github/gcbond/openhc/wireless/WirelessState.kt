@@ -327,6 +327,8 @@ object WirelessReducer {
             // 热点在握手、认证途中或协商之前开好，不打断当前这一步。
             is WirelessEvent.WifiNetworkReady -> state
             is WirelessEvent.ConnectionInfoSent -> connecting(state, WirelessStep.WAITING_PHONE_JOIN)
+            // 记住的通道号失效只是让调用方清掉设置，界面不用变（扫描照常继续）。
+            is WirelessEvent.RememberedChannelStale -> state
             is WirelessEvent.Ended -> stopping(state)
         }
     }

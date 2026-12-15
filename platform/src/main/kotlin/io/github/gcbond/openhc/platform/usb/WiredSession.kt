@@ -11,9 +11,11 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
-import android.util.Log
+import io.github.gcbond.openhc.platform.compat.DiagLog
+import io.github.gcbond.openhc.platform.compat.PlatformCompat
 import io.github.gcbond.openhc.platform.net.EthernetEndpoint
 import io.github.gcbond.openhc.platform.net.NcmDataPath
+import io.github.gcbond.openhc.platform.net.NtbPort
 import io.github.gcbond.openhc.platform.net.TunSpec
 import io.github.gcbond.openhc.platform.net.VpnConsent
 import io.github.gcbond.openhc.platform.net.VpnTunnel
@@ -55,6 +57,15 @@ class WiredSession(
          * 抛异常会让会话以 [WiredEndReason.ERROR] 结束，这次插入的 carInfo 也就用掉了。
          */
         fun onNetworkReady(network: WiredNetwork) {}
+
+        /**
+         * 用户态协议栈模式（[WiredSessionConfig.NetworkMode.USER_STACK]）下，USB 网卡就绪时调用。
+         *
+         * 与 [onNetworkReady] 的区别：这里没有 TUN，[link] 是原始的 USB 网卡数据口，
+         * 调用方（UsbSocketRunner）要自己从它读 NTB、拆帧、跑 TCP，并往它写回帧。
+         * 本会话不再碰这个链路的数据收发。
+         */
+        fun onUsbLinkReady(network: WiredNetwork, link: NtbPort) {}
     }
 
     private enum class Phase { IDLE, WAIT_PHONE, PERMISSION_PHONE, WAIT_NCM, PERMISSION_NCM, CONNECTED, ENDED }
@@ -91,6 +102,15 @@ class WiredSession(
     private var onGranted: ((UsbDevice) -> Unit)? = null
     private var carInfoSent = false
 
+    /** 正在等哪一段的 USB 授权；没有在等时为 null。被拒或超时时据此决定要不要原地重试。 */
+    private var permissionStage: UsbStage? = null
+
+    /** 这次等授权已经原地重试了几次。 */
+    private var permissionRetries = 0
+
+    /** 上一次真的弹出授权框的时刻（[SystemClock.uptimeMillis]），用来避免前后脚重复弹框。 */
+    private var lastPermissionRequestAt = 0L
+
     /** 发 carInfo 时已经存在的 USB 网卡设备，不是这次切过来的，不去碰。 */
     private var staleNcm: Set<String> = emptySet()
     private var receiverRegistered = false
@@ -114,6 +134,37 @@ class WiredSession(
         handler?.post { end(WiredEndReason.STOPPED) }
     }
 
+    /**
+     * 应用界面回到前台时调：正在等 USB 授权的话，看一眼现在到底有没有授权。
+     *
+     * 为什么需要它：车机上插线常被别的应用抢到前台，用户去关掉那个应用时，系统的授权框会被当成「取消」，
+     * 或者用户干脆没点。等用户切回 OpenHC，这里立刻补一次：授权其实已经给了就直接继续，
+     * 没给就重新弹一次框——不用用户自己发现「卡住了」再去拔线。
+     * 不在等授权时什么都不做。可在任意线程调用。
+     */
+    fun onUiForeground() {
+        handler?.post {
+            val stage = permissionStage ?: return@post
+            if (phase == Phase.ENDED || onGranted == null) return@post
+            val usb = usbManager ?: return@post
+            val device = findTarget(usb) ?: return@post
+            if (hasPermission(usb, device)) {
+                log("界面回到前台：USB 授权已经有了（$stage），继续")
+                return@post permissionGranted(device)
+            }
+            log("界面回到前台：还在等 USB 授权（$stage），重新弹一次授权框")
+            requestPermissionNow(usb, device, stage, phaseToken)
+        }
+    }
+
+    /** 当前 [target] 对应的设备；已经拔掉时返回 null。 */
+    private fun findTarget(usb: UsbManager): UsbDevice? = try {
+        val name = target ?: return null
+        usb.deviceList.values.firstOrNull { it.deviceName == name }
+    } catch (e: RuntimeException) {
+        null
+    }
+
     // ---------------------------------------------------------------- 阶段推进
 
     private fun begin() {
@@ -126,10 +177,13 @@ class WiredSession(
             log("系统没有声明支持 USB 主机模式，照常尝试")
         }
         // 先确认 VPN 授权再发 carInfo：手机每次插入只响应一次 carInfo，不能在建不了 TUN 的情况下把它用掉。
-        when (val consent = VpnConsent.check(app)) {
-            VpnConsent.Status.Granted -> Unit
-            is VpnConsent.Status.NeedsUserConsent -> return end(WiredEndReason.VPN_CONSENT_REQUIRED)
-            is VpnConsent.Status.Unavailable -> return end(WiredEndReason.VPN_UNAVAILABLE, consent.reason)
+        // 用户态协议栈模式不需要 VPN，跳过这一步（这正是它存在的理由）。
+        if (config.networkMode == WiredSessionConfig.NetworkMode.VPN_TUN) {
+            when (val consent = VpnConsent.check(app)) {
+                VpnConsent.Status.Granted -> Unit
+                is VpnConsent.Status.NeedsUserConsent -> return end(WiredEndReason.VPN_CONSENT_REQUIRED)
+                is VpnConsent.Status.Unavailable -> return end(WiredEndReason.VPN_UNAVAILABLE, consent.reason)
+            }
         }
         registerReceiver()
         enterPhase(Phase.WAIT_PHONE)
@@ -158,8 +212,16 @@ class WiredSession(
         when (phase) {
             Phase.WAIT_PHONE -> {
                 val normal = devices.firstOrNull { UsbDescriber.phoneMode(it) == PhoneUsbMode.NORMAL }
+                // 接管：上一次插入里 carInfo 已经发出去、手机也切成网卡了，但本进程被杀了（喵驾抢前台后系统清后台）。
+                // 这时不能等「普通状态的手机」——它已经不在那个状态了，只会干等到超时。
+                val ncm = if (config.resumePort > 0) {
+                    devices.firstOrNull { UsbDescriber.phoneMode(it) == PhoneUsbMode.NCM }
+                } else {
+                    null
+                }
                 when {
                     normal != null -> beginPhonePermission(normal)
+                    ncm != null -> resumeOnNcm(ncm)
                     devices.any { UsbDescriber.phoneMode(it) == PhoneUsbMode.USB_DEBUGGING } ->
                         setState(WiredState.UsbDebuggingOn)
                     else -> setState(WiredState.WaitingForPhone)
@@ -176,6 +238,18 @@ class WiredSession(
         }
     }
 
+    /**
+     * 接管已经切成 USB 网卡的手机：跳过 carInfo，直接要授权、开网络。
+     *
+     * 前提是调用方把**上一次真正发出去的控制端口**传进 [WiredSessionConfig.resumePort]：
+     * 手机是拿 carInfo 里那个端口来连车机的，换成新端口它不会重连。
+     */
+    private fun resumeOnNcm(device: UsbDevice) {
+        log("接管已切成 USB 网卡的手机 ${UsbDescriber.summary(device)}（复用上次的控制端口 ${config.resumePort}）")
+        // 已经在 NCM 状态了，不需要再发 carInfo；直接走 onNcmDevice 那条路。
+        onNcmDevice(device)
+    }
+
     private fun beginPhonePermission(device: UsbDevice) {
         target = device.deviceName
         enterPhase(Phase.PERMISSION_PHONE)
@@ -187,6 +261,8 @@ class WiredSession(
         log(reason)
         target = null
         onGranted = null
+        permissionStage = null
+        permissionRetries = 0
         enterPhase(Phase.WAIT_PHONE)
         setState(WiredState.WaitingForPhone)
         scanDevices()
@@ -224,7 +300,8 @@ class WiredSession(
         setState(WiredState.OpeningNetwork)
         awaitPermission(device, UsbStage.USB_NETWORK, config.timeouts.usbNetworkPermissionMs) { openNetwork(it) }
         // 趁用户看授权框（或系统自动授权）的工夫先把 TUN 建好；授权结果排在这之后处理。
-        ensureTunnel()
+        // 用户态协议栈模式不需要 TUN。
+        if (config.networkMode == WiredSessionConfig.NetworkMode.VPN_TUN) ensureTunnel()
     }
 
     private fun ensureTunnel(): Boolean {
@@ -253,7 +330,12 @@ class WiredSession(
 
     private fun openNetwork(device: UsbDevice) {
         val usb = usbManager ?: return
-        val tunnel = vpnTunnel ?: return
+        // TUN 模式必须先有 TUN（在 onNcmDevice 里已经提前建好）；没有说明建失败了，不该走到这里。
+        val tunnel = if (config.networkMode == WiredSessionConfig.NetworkMode.VPN_TUN) {
+            vpnTunnel ?: return end(WiredEndReason.VPN_FAILED, "TUN 还没建好")
+        } else {
+            null
+        }
         setState(WiredState.OpeningNetwork)
         val link = try {
             NcmUsbLink.open(usb, device, Build.VERSION.SDK_INT) { log(it) }
@@ -261,6 +343,12 @@ class WiredSession(
             return end(WiredEndReason.USB_NETWORK_UNUSABLE, e.message)
         }
         usbLink = link
+
+        // 用户态协议栈模式：不建 TUN，把链路直接交给上层（UsbSocketRunner 会自己收发帧）。
+        if (tunnel == null) {
+            return openUserStack(link)
+        }
+
         val endpoint = EthernetEndpoint(config.carAddress.address, config.carMac)
         val path = NcmDataPath(link, tunnel.tunnel, endpoint, dataPathListener)
         dataPath = path
@@ -278,15 +366,47 @@ class WiredSession(
         scheduleStatsLog()
     }
 
+    /**
+     * 用户态协议栈模式：把 USB 链路交给上层，由它自己跑 TCP 并收发帧。
+     *
+     * 这里只负责告诉回调"链路好了"，之后所有数据都由 [Callback.onUsbLinkReady] 的接收者处理。
+     * 不建 TUN、不碰内核网络栈，所以不需要任何特权。
+     */
+    private fun openUserStack(link: NtbPort) {
+        val network = WiredNetwork(
+            config.carAddress,
+            config.prefixLength,
+            { null },
+            { NcmDataPath.Stats.EMPTY },
+        )
+        try {
+            callback.onUsbLinkReady(network, link)
+        } catch (e: Exception) {
+            return end(WiredEndReason.ERROR, "onUsbLinkReady 出错: ${e.javaClass.simpleName}: ${e.message}")
+        }
+        if (stopRequested) return end(WiredEndReason.STOPPED)
+        enterPhase(Phase.CONNECTED)
+        log("用户态协议栈模式：链路已交给上层，不建 TUN")
+        setState(WiredState.Connected(network))
+        scheduleStatsLog()
+    }
+
     // ---------------------------------------------------------------- USB 授权
 
     /**
      * 拿到 [device] 的 USB 授权后调用 [granted]（总是经工作线程排队调用，不会在本方法里直接调）。
      * 没有授权时先等 [WiredTimeouts.permissionGraceMs] 看系统会不会自动授权，再弹授权框。
+     *
+     * 为什么第二段授权（USB 网卡）被拒或超时不再直接结束会话：车机上插线常被别的应用抢到前台，
+     * 用户去关那个应用的工夫，系统的授权框会被当成「取消」，或者等到超时。这时 carInfo 早就发出去了，
+     * 一旦按原来的逻辑结束会话，`replugRequired` 就是 true，用户被迫拔线等 5 秒——明明只是切走了一下。
+     * 所以这一段失败时先原地再请求一次授权，实在不行才结束。
      */
     private fun awaitPermission(device: UsbDevice, stage: UsbStage, timeoutMs: Long, granted: (UsbDevice) -> Unit) {
         val usb = usbManager ?: return
         onGranted = granted
+        permissionStage = stage
+        permissionRetries = 0
         val token = phaseToken
         val graceUntil = SystemClock.uptimeMillis() + config.timeouts.permissionGraceMs
         val check = object : Runnable {
@@ -297,17 +417,55 @@ class WiredSession(
                     handler?.postDelayed(this, GRACE_POLL_MS)
                     return
                 }
-                setState(WiredState.WaitingForUsbPermission(stage))
-                log("请求 USB 授权（$stage）")
-                try {
-                    usb.requestPermission(device, UsbCompat.permissionIntent(app, permissionAction))
-                } catch (e: RuntimeException) {
-                    end(WiredEndReason.ERROR, "请求 USB 授权失败: ${e.javaClass.simpleName}: ${e.message}")
-                }
+                requestPermissionNow(usb, device, stage, token)
             }
         }
         handler?.post(check)
-        timeout(timeoutMs) { end(WiredEndReason.USB_PERMISSION_TIMEOUT) }
+        timeout(timeoutMs) {
+            // 超时前再查一次：有些车机会在后台悄悄把授权给了，广播却没送到，白等一轮超时太亏。
+            if (hasPermission(usb, device)) {
+                log("等待 USB 授权超时，但复查发现已经授权（$stage），继续")
+                return@timeout permissionGranted(device)
+            }
+            if (retryPermission(usb, device, stage, token, "等待 USB 授权超时")) return@timeout
+            end(WiredEndReason.USB_PERMISSION_TIMEOUT)
+        }
+    }
+
+    /** 弹一次授权框。 */
+    private fun requestPermissionNow(usb: UsbManager, device: UsbDevice, stage: UsbStage, token: Int) {
+        if (phaseToken != token) return
+        // 刚弹过就不要再弹：回到前台补授权（onUiForeground）和 awaitPermission 自带的检查会前后脚都走到这里，
+        // 实测（日志 22:43:29）两次相隔 150ms 弹了两个框，用户点掉一个还以为没生效。
+        val now = SystemClock.uptimeMillis()
+        if (now - lastPermissionRequestAt < PERMISSION_REQUEST_GAP_MS) return
+        lastPermissionRequestAt = now
+        setState(WiredState.WaitingForUsbPermission(stage))
+        log("请求 USB 授权（$stage）")
+        try {
+            usb.requestPermission(device, UsbCompat.permissionIntent(app, permissionAction))
+        } catch (e: RuntimeException) {
+            end(WiredEndReason.ERROR, "请求 USB 授权失败: ${e.javaClass.simpleName}: ${e.message}")
+        }
+    }
+
+    /**
+     * 第二段授权（USB 网卡）被拒或超时后原地重试。返回 true 表示已经重新发起请求、调用方不要再结束会话。
+     *
+     * 只有已经发过 carInfo（手机切成网卡了，拔线重插代价很大）时才重试；第一段授权失败时手机还在普通状态，
+     * 结束会话不会要求拔线，按原样结束更简单，也免得反复弹框烦人。
+     */
+    private fun retryPermission(usb: UsbManager, device: UsbDevice, stage: UsbStage, token: Int, why: String): Boolean {
+        if (!PermissionRetryPolicy.shouldRetry(stage, carInfoSent, permissionRetries)) {
+            if (stage == UsbStage.USB_NETWORK && carInfoSent) {
+                log("$why，已重试 $permissionRetries 次仍拿不到授权，放弃")
+            }
+            return false
+        }
+        permissionRetries++
+        log("$why，原地重试授权（第 $permissionRetries 次，不用拔线）")
+        handler?.post { requestPermissionNow(usb, device, stage, token) }
+        return true
     }
 
     private fun onPermissionResult(device: UsbDevice, granted: Boolean) {
@@ -316,13 +474,19 @@ class WiredSession(
         // 以系统记录的授权为准：安卓 13 以前动态注册的接收器对别的应用开放，广播里的「已授权」可能是伪造的。
         when {
             hasPermission(usb, device) -> permissionGranted(device)
-            !granted -> end(WiredEndReason.USB_PERMISSION_DENIED)
+            !granted -> {
+                val stage = permissionStage
+                if (stage != null && retryPermission(usb, device, stage, phaseToken, "USB 授权被拒")) return
+                end(WiredEndReason.USB_PERMISSION_DENIED)
+            }
         }
     }
 
     private fun permissionGranted(device: UsbDevice) {
         val next = onGranted ?: return
         onGranted = null
+        permissionStage = null
+        permissionRetries = 0
         next(device)
     }
 
@@ -371,7 +535,15 @@ class WiredSession(
         }
 
         override fun onMilestone(milestone: NcmDataPath.Milestone, detail: String) {
-            log("数据面 $milestone $detail")
+            // 这两条是排查「连上就断」的关键：前者说明 USB 读一开始就失败（原因写在 detail 里），
+            // 后者说明接口确实被别的进程抢走过、又被我们抢了回来（车机上的系统级投屏应用会这么干）。
+            when (milestone) {
+                NcmDataPath.Milestone.FIRST_USB_READ_ERROR ->
+                    log("USB 读失败（第一次）：$detail")
+                NcmDataPath.Milestone.USB_INTERFACE_RECLAIMED ->
+                    log("USB 接口被别的进程抢走过，已重新抢回来：$detail")
+                else -> log("数据面 $milestone $detail")
+            }
         }
     }
 
@@ -389,6 +561,7 @@ class WiredSession(
         if (phase == Phase.ENDED) return
         enterPhase(Phase.ENDED)
         onGranted = null
+        permissionStage = null
         handler?.removeCallbacksAndMessages(null)
         unregisterReceiver()
         // 顺序要紧：先等搬运线程退出，再关 USB 连接和 TUN，最后解除 VPN 服务绑定。
@@ -401,15 +574,8 @@ class WiredSession(
         ACTIVE.compareAndSet(this, null)
         log("会话结束：$reason${detail?.let { "（$it）" } ?: ""}")
         setState(WiredState.Ended(reason, replugRequired = carInfoSent, detail = detail))
-        // quitSafely 是 API 18 才有；安卓 4.1 上用 quit()（同样会处理完已投递的消息再退出）。
-        thread?.let { t ->
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.JELLY_BEAN_MR2) {
-                t.quitSafely()
-            } else {
-                @Suppress("DEPRECATION")
-                t.quit()
-            }
-        }
+        // quitSafely 是 API 18 才有；低版本在 PlatformCompat 里退化成 quit()。
+        thread?.let { PlatformCompat.quitThread(it) }
     }
 
     // ---------------------------------------------------------------- 工具
@@ -428,11 +594,11 @@ class WiredSession(
     private fun setState(next: WiredState) {
         if (next == state) return
         state = next
-        Log.i(TAG, "状态 $next")
+        DiagLog.i(TAG, "状态 $next")
         try {
             callback.onStateChanged(next)
         } catch (e: RuntimeException) {
-            Log.e(TAG, "onStateChanged 出错", e)
+            DiagLog.e(TAG, "onStateChanged 出错", e)
         }
     }
 
@@ -441,7 +607,7 @@ class WiredSession(
         handler?.postDelayed(object : Runnable {
             override fun run() {
                 if (phaseToken != token) return
-                dataPath?.let { Log.i(TAG, "流量 ${it.stats()}") }
+                dataPath?.let { DiagLog.i(TAG, "流量 ${it.stats()}") }
                 handler?.postDelayed(this, STATS_INTERVAL_MS)
             }
         }, STATS_INTERVAL_MS)
@@ -487,7 +653,7 @@ class WiredSession(
     }
 
     private fun log(message: String) {
-        Log.i(TAG, message)
+        DiagLog.i(TAG, message)
     }
 
     private companion object {
@@ -496,10 +662,29 @@ class WiredSession(
         const val GRACE_POLL_MS = 50L
         const val CAR_INFO_ATTEMPTS = 3
         const val CAR_INFO_RETRY_DELAY_MS = 300L
+        /** 两次弹授权框之间至少隔这么久。系统弹框本身要几百毫秒才出来，太近的重复请求只会叠框。 */
+        const val PERMISSION_REQUEST_GAP_MS = 1_500L
+
         const val STATS_INTERVAL_MS = 10_000L
         const val TUN_MTU = 1500
 
         /** 同一进程里正在进行的会话。 */
         val ACTIVE = AtomicReference<WiredSession?>(null)
     }
+}
+
+/**
+ * USB 授权被拒或超时后要不要原地重试。纯逻辑，不碰安卓类。
+ *
+ * 只对第二段（手机已切成 USB 网卡）重试：那时 carInfo 已经发出去了，按原来的逻辑结束会话会要求拔线重插，
+ * 而用户往往只是被别的应用抢了前台、把授权框点没了——原地再弹一次框就能救回来，比拔线友好得多。
+ * 第一段失败时手机还在普通状态，结束会话不会要求拔线，反复弹框只会烦人，所以不重试。
+ */
+object PermissionRetryPolicy {
+
+    /** 最多重试几次。 */
+    const val LIMIT = 2
+
+    fun shouldRetry(stage: UsbStage, carInfoSent: Boolean, retried: Int): Boolean =
+        stage == UsbStage.USB_NETWORK && carInfoSent && retried < LIMIT
 }

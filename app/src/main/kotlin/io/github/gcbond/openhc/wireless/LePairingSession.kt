@@ -12,7 +12,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.util.Log
+import io.github.gcbond.openhc.settings.AppLog
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
 import androidx.core.content.edit
@@ -86,7 +86,7 @@ internal class LePairingSession(context: Context) {
         when (val plan = LePairingRules.planName(current, LePairingNames.saved(app))) {
             LePairingRules.NamePlan.Unknown -> return fail(LePairingFailure.NAME_UNKNOWN)
             is LePairingRules.NamePlan.Reuse -> {
-                Log.i(TAG, "车机蓝牙名称还是上次的临时名称，沿用记着的原名称")
+                AppLog.i(TAG, "车机蓝牙名称还是上次的临时名称，沿用记着的原名称")
                 original = plan.original
                 openEntrance()
             }
@@ -99,7 +99,7 @@ internal class LePairingSession(context: Context) {
                     return fail(LePairingFailure.RENAME_REFUSED)
                 }
                 renamed = true
-                Log.i(TAG, "车机蓝牙名称临时改成 ${LePairingRules.PAIRING_NAME}，等它生效")
+                AppLog.i(TAG, "车机蓝牙名称临时改成 ${LePairingRules.PAIRING_NAME}，等它生效")
                 waitForName(adapter, SystemClock.uptimeMillis() + NAME_WAIT_MS)
             }
         }
@@ -109,7 +109,7 @@ internal class LePairingSession(context: Context) {
     fun close(why: String) {
         if (closed) return
         closed = true
-        Log.i(TAG, "补配对结束（$why），状态 ${status.value.stage}")
+        AppLog.i(TAG, "补配对结束（$why），状态 ${status.value.stage}")
         shutdown()
         visibility?.removeListener(visibilityListener)
         main.removeCallbacks(expire)
@@ -128,7 +128,7 @@ internal class LePairingSession(context: Context) {
                 when {
                     now == LePairingRules.PAIRING_NAME -> openEntrance()
                     SystemClock.uptimeMillis() >= deadline -> {
-                        Log.w(TAG, "改名 ${NAME_WAIT_MS}ms 后还没生效，照常开入口（手机列表里可能显示原来的名称）")
+                        AppLog.w(TAG, "改名 ${NAME_WAIT_MS}ms 后还没生效，照常开入口（手机列表里可能显示原来的名称）")
                         openEntrance()
                     }
                     else -> {
@@ -146,7 +146,7 @@ internal class LePairingSession(context: Context) {
         val adapter = adapter ?: return
         if (closed || entranceOpen) return
         entranceOpen = true
-        val p = LePairingPeripheral(app, adapter, peripheralEvents) { Log.i(TAG, it) }
+        val p = LePairingPeripheral(app, adapter, peripheralEvents) { AppLog.i(TAG, it) }
         peripheral = p
         p.open()
     }
@@ -167,11 +167,11 @@ internal class LePairingSession(context: Context) {
         }
 
         override fun onClientConnection(address: String, connected: Boolean) = post {
-            Log.i(TAG, "${MacText.mask(address)} 经 LE ${if (connected) "连上了" else "断开了"}")
+            AppLog.i(TAG, "${MacText.mask(address)} 经 LE ${if (connected) "连上了" else "断开了"}")
         }
 
         override fun onEncryptedRead(address: String) = post {
-            Log.i(TAG, "${MacText.mask(address)} 在加密链路上读了特征：LE 加密配对已完成")
+            AppLog.i(TAG, "${MacText.mask(address)} 在加密链路上读了特征：LE 加密配对已完成")
             signal(LePairingSignal.EncryptedRead)
         }
     }
@@ -196,7 +196,7 @@ internal class LePairingSession(context: Context) {
         val current = BondState.of(intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR)) ?: return
         val previous = BondState.of(intent.getIntExtra(BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE, BluetoothDevice.ERROR))
         val device = IntentCompat.getParcelableExtra(intent, BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
-        Log.i(TAG, "配对状态：${device?.let { describe(it) } ?: "未知设备"} $previous → $current")
+        AppLog.i(TAG, "配对状态：${device?.let { describe(it) } ?: "未知设备"} $previous → $current")
         signal(LePairingSignal.Bond(previous, current))
     }
 
@@ -233,7 +233,7 @@ internal class LePairingSession(context: Context) {
             ContextCompat.registerReceiver(app, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
             receiverRegistered = true
         } catch (e: RuntimeException) {
-            Log.w(TAG, "注册不了配对状态广播：${e.message}（配对成没成看手机来读特征）")
+            AppLog.w(TAG, "注册不了配对状态广播：${e.message}（配对成没成看手机来读特征）")
         }
     }
 
@@ -245,7 +245,7 @@ internal class LePairingSession(context: Context) {
         val after = LePairingReducer.reduce(before, signal)
         if (after == before) return
         mutableStatus.value = after
-        Log.i(TAG, "补配对 ${before.stage} → ${after.stage}${after.failure?.let { "（$it${after.detail?.let { d -> "：$d" } ?: ""}）" } ?: ""}")
+        AppLog.i(TAG, "补配对 ${before.stage} → ${after.stage}${after.failure?.let { "（$it${after.detail?.let { d -> "：$d" } ?: ""}）" } ?: ""}")
         // 出错或自动关掉之后入口没用了：马上关、改回名称；配对完成的等车主点「完成」再收。
         if (after.stage == LePairingStage.FAILED || after.stage == LePairingStage.EXPIRED) shutdown()
     }
@@ -277,7 +277,7 @@ internal class LePairingSession(context: Context) {
         if (renamed && adapter != null && LePairingNames.setName(adapter, name)) {
             renamed = false
             LePairingNames.forget(app)
-            Log.i(TAG, "补配对结束：车机蓝牙名称已改回原来的")
+            AppLog.i(TAG, "补配对结束：车机蓝牙名称已改回原来的")
             return
         }
         // 沿用上次留下的、或这次没改回去（蓝牙关了等）：按记录和规则改，改不了就等蓝牙打开或下次启动。
@@ -294,7 +294,7 @@ internal class LePairingSession(context: Context) {
 
     private fun onAwayTooLong() {
         if (closed || status.value.finished) return
-        Log.i(TAG, "离开本应用超过 ${AWAY_LIMIT_MS / 1000} 秒，关掉配对入口、改回名称")
+        AppLog.i(TAG, "离开本应用超过 ${AWAY_LIMIT_MS / 1000} 秒，关掉配对入口、改回名称")
         signal(LePairingSignal.Expired)
     }
 
@@ -359,7 +359,7 @@ internal object LePairingNames {
     fun setName(adapter: BluetoothAdapter, name: String): Boolean = try {
         adapter.setName(name)
     } catch (e: RuntimeException) {
-        Log.w(TAG, "改不了车机蓝牙名称：${e.javaClass.simpleName}：${e.message}")
+        AppLog.w(TAG, "改不了车机蓝牙名称：${e.javaClass.simpleName}：${e.message}")
         false
     }
 
@@ -376,21 +376,21 @@ internal object LePairingNames {
         return when (val plan = LePairingRules.restorePlan(saved, current, on)) {
             LePairingRules.RestorePlan.Nothing -> true
             LePairingRules.RestorePlan.Forget -> {
-                Log.i(TAG, "$why：车机蓝牙名称已不是临时名称，不用改回，删掉记录")
+                AppLog.i(TAG, "$why：车机蓝牙名称已不是临时名称，不用改回，删掉记录")
                 forget(context)
                 true
             }
             is LePairingRules.RestorePlan.Rename -> if (adapter != null && setName(adapter, plan.name)) {
-                Log.i(TAG, "$why：车机蓝牙名称已改回原来的")
+                AppLog.i(TAG, "$why：车机蓝牙名称已改回原来的")
                 forget(context)
                 true
             } else {
-                Log.w(TAG, "$why：车机蓝牙名称没能改回去，蓝牙重新打开或下次启动时再试")
+                AppLog.w(TAG, "$why：车机蓝牙名称没能改回去，蓝牙重新打开或下次启动时再试")
                 restoreWhenBluetoothOn(context)
                 false
             }
             LePairingRules.RestorePlan.Later -> {
-                Log.i(TAG, "$why：现在改不回车机蓝牙名称（蓝牙关着或读不到名称），之后再试")
+                AppLog.i(TAG, "$why：现在改不回车机蓝牙名称（蓝牙关着或读不到名称），之后再试")
                 restoreWhenBluetoothOn(context)
                 false
             }
@@ -422,7 +422,7 @@ internal object LePairingNames {
             )
             waitingForBluetooth = true
         } catch (e: RuntimeException) {
-            Log.w(TAG, "注册不了蓝牙开关的广播：${e.message}")
+            AppLog.w(TAG, "注册不了蓝牙开关的广播：${e.message}")
         }
     }
 

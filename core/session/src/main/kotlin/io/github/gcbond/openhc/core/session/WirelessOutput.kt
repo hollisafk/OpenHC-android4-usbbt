@@ -186,6 +186,17 @@ sealed class WirelessEvent : WirelessOutput {
         override fun toString() = "ReconnectAwaitingPhone(状态=$status)"
     }
 
+    /**
+     * 记住的蓝牙控制通道号（[channel]）已经不对了，请调用方把它忘掉。
+     *
+     * 两种来源：按这个号连不上（手机端 App 重启过、通道号变了），或者连上了但没走通 OpenHC 的握手就被手机
+     * 关掉/出错/超时（撞上的是 PBAP、MAP 这类系统服务通道）。不清理的话下次回连还会先在这个号上白撞一次，
+     * 撞上系统服务通道时手机上还要再弹一次授权框。
+     */
+    class RememberedChannelStale(val address: String, val channel: Int) : WirelessEvent() {
+        override fun toString() = "RememberedChannelStale(通道 $channel 已失效)"
+    }
+
     class Ended(val reason: WirelessEndReason) : WirelessEvent() {
         override fun toString() = "Ended($reason)"
     }

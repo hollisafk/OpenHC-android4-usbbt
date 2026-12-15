@@ -36,6 +36,14 @@ class DmsdpConfig(
      */
     val mic: Mic? = null,
     /**
+     * 虚拟 Modem 的通话音频服务（服务类型 256 麦克风、512 扬声器）；null（默认）表示不声明。
+     *
+     * 手机侧只在 `AudioAbstractExecutor.getModemService()` 里找这两个类型，找不到就直接放弃把通话音频切到车机，
+     * 所以要做车载通话就必须声明。声明后手机在打电话时才把通话的上下行音频当作数据会话发过来，媒体音频仍走
+     * 2 和 4。这里只是「声明能力」，不参与媒体音频的编解码协商。
+     */
+    val virtualModem: VirtualModem? = null,
+    /**
      * 显示以外要声明的服务（扩展点，例如以后的扬声器）。手机发 104 时，掩码与服务类型号
      * 有交集就回这条 102，按「显示在前、这里的顺序在后」逐条回。
      */
@@ -67,6 +75,7 @@ class DmsdpConfig(
         display?.let { ids += DISPLAY_SERVICE_ID }
         speaker?.let { ids += SPEAKER_SERVICE_ID }
         mic?.let { ids += MIC_SERVICE_ID }
+        virtualModem?.let { ids += VIRMODEM_MIC_SERVICE_ID; ids += VIRMODEM_SPEAKER_SERVICE_ID }
         for (service in additionalServices) require(ids.add(service.serviceId)) { "服务 ID 重复: ${service.serviceId}" }
     }
 
@@ -183,6 +192,16 @@ class DmsdpConfig(
         override fun toString() = "Mic(${profile ?: "不声明能力"})"
     }
 
+    /**
+     * 虚拟 Modem 的通话音频服务，成对声明：服务类型 256（麦克风，车上行）与 512（扬声器，车下行）。
+     *
+     * 属性照媒体麦克风/扬声器的形状给（2005、2004、2003 空串），不挂 2102：通话音频的编解码由手机侧虚拟 Modem
+     * 自己决定，不经过这里的能力协商。两条服务只作为「车机有通话音频通道」的标记。
+     */
+    class VirtualModem {
+        override fun toString() = "VirtualModem(256+512)"
+    }
+
     /** 文件分享的本机时限（不是手机协议规定的时间）。 */
     class FileShare(
         /** 收到文件请求后等用户确认的时间，超时回拒绝。 */
@@ -206,6 +225,21 @@ class DmsdpConfig(
         /** 麦克风在服务声明（102、104 掩码）和数据会话消息里的服务类型号（两处相同）。 */
         const val SERVICE_TYPE_MIC = 2
         const val MIC_SERVICE_ID = "mic1"
+
+        /**
+         * 虚拟 Modem 麦克风的服务类型号。手机在 104 掩码里一定会请求这一位（实测掩码 `0x33f` 含 bit8）。
+         *
+         * 手机侧 `AudioAbstractExecutor.getModemService()` 只收 256 和 512 这两种类型的服务，返回空列表时
+         * `changeModemService()` 直接 return，通话音频永远不会切到车机（日志
+         * "change hfp to mobile mic service list is empty"）。这两个服务不是给媒体音频用的，媒体音频仍走
+         * 2 和 4；它们只让手机认为车机具备通话音频通道，从而把通话接到车机上。
+         */
+        const val SERVICE_TYPE_VIRMODEM_MIC = 256
+        const val VIRMODEM_MIC_SERVICE_ID = "virmodemmic1"
+
+        /** 虚拟 Modem 扬声器的服务类型号，与 [SERVICE_TYPE_VIRMODEM_MIC] 成对出现。 */
+        const val SERVICE_TYPE_VIRMODEM_SPEAKER = 512
+        const val VIRMODEM_SPEAKER_SERVICE_ID = "virmodemspeaker1"
 
         /**
          * 扬声器服务属性 2102 的值：一段 JSON 文本，作为字符串放进属性。键名和顺序照实测接受的形状，不要改：

@@ -34,9 +34,14 @@ class SilentConnectPolicyTest {
         // 安卓 8.0 以下没有本地热点、用不了无线：不管无线设置怎样，都在后台等插线。
         assertEquals(BootRoute.SILENT_WIRED, route(waitForCable = false, hotspotSupported = false))
         assertEquals(BootRoute.SILENT_WIRED, route(waitForCable = false, hotspotSupported = false, wirelessPermissionsGranted = false))
-        assertEquals(BootRoute.UI_FOR_VPN, route(waitForCable = false, hotspotSupported = false, vpnGranted = false), "照有线：缺 VPN 授权才打开界面")
+        // 没有 VPN 授权也照样后台等：有线改走用户态协议栈，不再需要界面弹授权框。
+        assertEquals(BootRoute.SILENT_WIRED, route(waitForCable = false, hotspotSupported = false, vpnGranted = false))
         assertEquals(BootRoute.SILENT_WIRED, SilentConnectPolicy.wiredRoute(vpnGranted = true))
-        assertEquals(BootRoute.UI_FOR_VPN, SilentConnectPolicy.wiredRoute(vpnGranted = false))
+        assertEquals(BootRoute.SILENT_WIRED, SilentConnectPolicy.wiredRoute(vpnGranted = false))
+        // 「总是 TUN」但没有授权：后台等插线必然连不上，要打开界面让用户去授权。
+        assertEquals(BootRoute.UI_FOR_PERMISSIONS, SilentConnectPolicy.wiredRoute(vpnGranted = false, tunOnly = true))
+        // 「总是 TUN」且已授权：照常后台等。
+        assertEquals(BootRoute.SILENT_WIRED, SilentConnectPolicy.wiredRoute(vpnGranted = true, tunOnly = true))
     }
 
     @Test
@@ -62,7 +67,8 @@ class SilentConnectPolicyTest {
     fun whatOnlyTheUiCanFixOpensTheUi() {
         assertEquals(BootRoute.UI_FOR_IDENTITY, route(waitForCable = true, identityLoaded = false))
         assertEquals(BootRoute.UI_FOR_IDENTITY, route(waitForCable = false, identityLoaded = false))
-        assertEquals(BootRoute.UI_FOR_VPN, route(waitForCable = true, vpnGranted = false), "VPN 授权框只能从界面弹")
+        // 没有 VPN 授权不再需要打开界面（有线走用户态协议栈）。
+        assertEquals(BootRoute.SILENT_WIRED, route(waitForCable = true, vpnGranted = false))
         assertEquals(BootRoute.UI_FOR_PERMISSIONS, route(waitForCable = false, wirelessPermissionsGranted = false))
         for (r in listOf(BootRoute.OPEN_UI, BootRoute.UI_FOR_IDENTITY, BootRoute.UI_FOR_VPN, BootRoute.UI_FOR_PERMISSIONS)) {
             assertTrue(r.opensUi, "$r")

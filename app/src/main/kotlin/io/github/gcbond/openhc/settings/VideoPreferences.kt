@@ -2,6 +2,7 @@ package io.github.gcbond.openhc.settings
 
 import android.content.Context
 import androidx.core.content.edit
+import io.github.gcbond.openhc.platform.media.DecoderCatalog
 import io.github.gcbond.openhc.platform.media.VideoDecoder
 
 /**
@@ -18,11 +19,28 @@ class VideoPreferences(context: Context) {
         get() = prefs.getBoolean(KEY_FRAME_PACING, true)
         set(value) = prefs.edit { putBoolean(KEY_FRAME_PACING, value) }
 
+    /**
+     * 解码方式：默认硬件优先（[DecoderCatalog.Mode.AUTO]）。车机硬件解码器能力不够、画面延迟越积越大，
+     * 甚至把连接拖断时，改成软件解码（[DecoderCatalog.Mode.SOFTWARE_ONLY]）更稳。
+     */
+    var decodeMode: DecoderCatalog.Mode
+        get() = if (prefs.getBoolean(KEY_SOFTWARE_DECODE, false)) {
+            DecoderCatalog.Mode.SOFTWARE_ONLY
+        } else {
+            DecoderCatalog.Mode.AUTO
+        }
+        set(value) = prefs.edit { putBoolean(KEY_SOFTWARE_DECODE, value == DecoderCatalog.Mode.SOFTWARE_ONLY) }
+
+    /** 是不是选了软件解码（设置页和协商帧率都要看它）。 */
+    val softwareDecode: Boolean get() = decodeMode == DecoderCatalog.Mode.SOFTWARE_ONLY
+
     /** 下一次连接的解码器选项。 */
-    fun decoderOptions(): VideoDecoder.Options = VideoDecoder.Options(framePacing = framePacing)
+    fun decoderOptions(): VideoDecoder.Options =
+        VideoDecoder.Options(framePacing = framePacing, decodeMode = decodeMode)
 
     private companion object {
         const val FILE = "openhc-video"
         const val KEY_FRAME_PACING = "debug_frame_pacing"
+        const val KEY_SOFTWARE_DECODE = "software_decode"
     }
 }

@@ -1,6 +1,7 @@
 package io.github.gcbond.openhc.connection
 
 import io.github.gcbond.openhc.core.session.DisplaySettings
+import io.github.gcbond.openhc.platform.media.DecoderCatalog
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -82,12 +83,30 @@ object DisplayPlan {
     const val MIN_GOP = 30
     const val MAX_GOP = 600
 
-    /** [uiScalePercent]：界面大小，见 [UI_SCALE_CHOICES]；只能缩小（1～100）。 */
+    /**
+     * 软件解码时声明帧率的上限。系统自带的软件 H.264 解码器解 1080p 大致只到 30 帧左右，
+     * 声明得更高只会让输入缓冲一直占满（延迟越积越大、连接被拖垮），所以软解时把声明帧率压到这个值。
+     */
+    const val SOFTWARE_DECODE_MAX_FPS = 30
+
+    /**
+     * 软件解码时画布的最长边。系统自带的软件 H.264 解码器在很多车机上只声明支持到 1280×720
+     * （实测 rk3399 的 `/etc/media_codecs_google_video.xml` 就是 `max="1280x720"`），
+     * 按 1080p 送过去会直接被判不支持、配置失败。所以软解时把画布等比缩到这个范围以内。
+     */
+    const val SOFTWARE_DECODE_MAX_SIDE = 1280
+
+    /**
+     * [uiScalePercent]：界面大小，见 [UI_SCALE_CHOICES]；只能缩小（1～100）。[softwareDecode] 见 [SOFTWARE_DECODE_MAX_FPS]。
+     * [decoderMaxFps]：车机解码器在这个画布尺寸下声明能达到的帧率，0 表示查不到（不设上限）。
+     */
     fun resolve(
         screen: ScreenSpec,
         resolution: ResolutionChoice,
         fpsSetting: Int,
         uiScalePercent: Int = DEFAULT_UI_SCALE,
+        softwareDecode: Boolean = false,
+        decoderMaxFps: Int = 0,
     ): DisplaySettings {
         require(screen.width > 0 && screen.height > 0 && screen.densityDpi > 0 && screen.autoFps > 0) { "屏幕参数非法: $screen" }
         require(uiScalePercent in 1..100) { "界面大小只能是 1～100%: $uiScalePercent" }
@@ -95,8 +114,9 @@ object DisplayPlan {
             ResolutionChoice.Auto -> screen.width to screen.height
             is ResolutionChoice.Fixed -> resolution.width to resolution.height
         }
-        val width = even(rawW)
-        val height = even(rawH)
+        val canvas = canvasOf(rawW, rawH, softwareDecode)
+        val width = canvas.width
+        val height = canvas.height
         // 车机把画面等比放大到屏幕上的倍数。
         val displayScale = minOf(screen.width.toDouble() / width, screen.height.toDouble() / height)
         val dpi = max(MIN_DPI, (screen.densityDpi / displayScale * uiScalePercent / 100.0).roundToInt())
@@ -107,7 +127,11 @@ object DisplayPlan {
         } else {
             dpi
         }
-        val fps = if (fpsSetting > 0) fpsSetting else screen.autoFps
+        val wanted = if (fpsSetting > 0) fpsSetting else screen.autoFps
+        // 软解自己有个上限；解码器声明的能力再压一道：声明得比解码器能解的更高，
+        // 只会让输入缓冲长期占满，延迟越积越大，最后把连接拖断（见 DecoderCatalog.Mode）。
+        val fps = listOf(wanted, if (softwareDecode) SOFTWARE_DECODE_MAX_FPS else Int.MAX_VALUE, decoderMaxFps.takeIf { it > 0 } ?: Int.MAX_VALUE)
+            .min()
         return DisplaySettings(
             width = width,
             height = height,
@@ -125,6 +149,41 @@ object DisplayPlan {
      * 不声明时手机可能很久才发一个，期间画面一直出不来。声明了手机会照做，最坏也只等这么久。
      * 也不宜太密：关键帧比普通帧大好几倍，太密费码率。
      */
+    /** 画布尺寸（[resolve] 和查解码器能力都要用，单独拎出来免得两处算法走偏）。 */
+    fun canvasOf(rawWidth: Int, rawHeight: Int, softwareDecode: Boolean): CanvasSize {
+        var width = even(rawWidth)
+        var height = even(rawHeight)
+        if (softwareDecode) {
+            // 软解：画布等比缩到最长边 SOFTWARE_DECODE_MAX_SIDE 以内（不放大）。
+            val longest = maxOf(width, height)
+            if (longest > SOFTWARE_DECODE_MAX_SIDE) {
+                val scale = SOFTWARE_DECODE_MAX_SIDE.toDouble() / longest
+                width = even((width * scale).roundToInt())
+                height = even((height * scale).roundToInt())
+            }
+        }
+        return CanvasSize(width, height)
+    }
+
+    /** 画布尺寸。 */
+    data class CanvasSize(val width: Int, val height: Int)
+
+    /**
+     * 车机解码器在这个画布下声明能达到的帧率，0 表示查不到。
+     * 拿它给声明帧率设上限：声明得比解码器能解的更高，只会让输入缓冲长期占满、延迟越积越大，最后把连接拖断。
+     */
+    fun decoderMaxFps(screen: ScreenSpec, softwareDecode: Boolean): Int {
+        val canvas = canvasOf(screen.width, screen.height, softwareDecode)
+        val mode = if (softwareDecode) DecoderCatalog.Mode.SOFTWARE_ONLY else DecoderCatalog.Mode.AUTO
+        // 这一项只是「给声明帧率设上限」的优化：查不到就不设上限，绝不能因为它把整条连接搞崩。
+        // 老系统上系统接口缺失抛的是 Error（NoSuchMethodError / NoClassDefFoundError），不是 Exception。
+        return try {
+            DecoderCatalog.achievableFps(canvas.width, canvas.height, mode)
+        } catch (e: Throwable) {
+            0
+        }
+    }
+
     fun keyFrameInterval(fps: Int): Int {
         require(fps > 0) { "帧率必须是正数" }
         return (fps.toLong() * KEY_FRAME_SECONDS).coerceIn(MIN_GOP.toLong(), MAX_GOP.toLong()).toInt()

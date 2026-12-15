@@ -204,6 +204,7 @@ internal class DesktopApp(private val options: DesktopOptions, private val out: 
                 firstFrameAt = System.nanoTime()
                 log("收到首帧" + (if (phoneAt != 0L) "（距手机连上 ${seconds(firstFrameAt - phoneAt)}）" else ""))
             }
+            SessionEvent.ProjectionPaused -> log("手机暂停了投屏显示服务（用户点了车机桌面），连接保持")
             is SessionEvent.Diagnostic -> log("诊断（${event.layer}）：${event.message}")
             is SessionEvent.Ended -> {
                 endReason = event.reason

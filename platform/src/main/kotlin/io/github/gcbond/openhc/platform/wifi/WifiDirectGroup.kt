@@ -117,6 +117,18 @@ class WifiDirectGroupOwner(
 
     /** 安卓 6～9：等系统回话的那次「指定信道」的序号；系统的直连没开时不回话，到点按没建成报。 */
     private var pinRequest = 0
+
+    /** 本次有没有下发过「打开 WiFi」：只请求一次，别每 200 毫秒轮询都下发。 */
+    private var wifiEnableTried = false
+
+    /**
+     * 建组被系统拒绝后，是否清过残留组并重试过当前频率（QPlay 的做法：BUSY/ERROR 时先 removeGroup 再试同一个）。
+     * 每次建组请求与每次换频率时清零，保证一个频率只清理重试一次，不会死循环。
+     */
+    private var clearedRetryForIndex = -1
+
+    /** 上次建组成功过的频率，下次从它开始试（QPlay 的 P2pConfigurationMemory：记住成功频率省掉逐个试的几十秒）。 */
+    private var preferredFrequency: Int? = null
     private var cellular: ConnectivityManager.NetworkCallback? = null
     private val poll = Runnable { pollGroup() }
     private val watch = Runnable { watchGroup() }
@@ -150,19 +162,40 @@ class WifiDirectGroupOwner(
     }
 
     /**
-     * 建组要车机 WiFi 开着。这台车开过本地热点后 WiFi 会被关掉、停热点一两秒后才回来，所以关着时先等一会儿；
-     * 到点还关着就明说，不让每个频率挨个被拒。
+     * 建组要车机 WiFi 开着。这台车开过本地热点后 WiFi 会被关掉、停热点一两秒后才回来，所以关着时先等一会儿。
+     *
+     * QPlay（deku772/QPlay）的 P2pSelfHeal 指出：低端 SoC 上「10003 无线建链失败」的头号原因就是 WiFi 射频关着，
+     * 只等不主动开，射频不会自己回来。安卓 9 及以下应用还能 setWifiEnabled（与 WifiRestore 的口径一致，API 22 起可用），
+     * 所以这里主动下发一次打开，再继续等射频就绪；安卓 10 起系统不给应用开，保持原来的提示让车主去系统里开。
      */
     private fun waitWifiOn() {
         if (stopped || stage != Stage.IDLE) return
         val on = wifiEnabled()
+        if (!on && !wifiEnableTried && Build.VERSION.SDK_INT <= ANDROID_9) {
+            wifiEnableTried = true
+            val ok = try {
+                @Suppress("DEPRECATION")
+                (app.getSystemService(Context.WIFI_SERVICE) as? WifiManager)?.setWifiEnabled(true) == true
+            } catch (e: RuntimeException) {
+                false
+            }
+            log(if (ok) "车机 WiFi 关着：已请求打开，等射频就绪" else "车机 WiFi 关着：请求打开被拒（系统限制），继续等它自己回来")
+        }
         if (!on && now() < deadline) {
             handler.postDelayed({ waitWifiOn() }, POLL_MS)
             return
         }
         if (!on) return fail("车机 WiFi 关着，建不了直连组（等了 ${WIFI_ON_WAIT_MS / 1000} 秒也没开）")
         val station = stationFrequency()
-        plan = if (legacy) DirectGroupRules.pinnedPlan(station, fiveGhzSupported()) else DirectGroupRules.plan(station)
+        val base = if (legacy) DirectGroupRules.pinnedPlan(station, fiveGhzSupported()) else DirectGroupRules.plan(station)
+        // 上次成功过的频率排到最前（QPlay 的 remember/forget）：省掉从高到低逐个试的几十秒。
+        // 只在它还在这个系统的候选表里时才调整；系统换了、频段不支持了就照常规顺序。
+        val preferred = preferredFrequency
+        plan = if (preferred != null && preferred in base) {
+            listOf(preferred) + base.filter { it != preferred }
+        } else {
+            base
+        }
         log(
             "开始建直连组：车机 WiFi ${if (station > 0) "连在 $station MHz" else "没连"}，" +
                 "依次试 ${plan.joinToString("、") { it?.let { mhz -> "$mhz" } ?: "由系统定" }}" +
@@ -317,14 +350,65 @@ class WifiDirectGroupOwner(
         pollGroup()
     }
 
+    /**
+     * 建组被系统拒绝。
+     *
+     * QPlay（P2pStartupRecovery）实测：BUSY / ERROR 多半是上一次失败留下的半成品组还挂在 p2p0 上，
+     * 不拆掉就直接换频率，下一次 createGroup 还是立刻失败，形成「每个频率都失败」的死循环
+     * （正是日志里「试过的频率都没建成直连组」的样子）。所以先拆残留组、等 500 毫秒，再重试同一个频率一次；
+     * 清过一次仍失败才换下一个。其他拒绝原因（不支持、没权限）保持原样直接换。
+     */
     private fun onCreateRejected(reason: Int) {
         if (stopped || stage != Stage.CREATING) return
-        log("按 ${label(requested)} 建组被系统拒绝（${reasonText(reason)}），换下一个")
-        next()
+        val retryable = reason == WifiP2pManager.BUSY || reason == WifiP2pManager.ERROR
+        if (!retryable || clearedRetryForIndex == index) {
+            log("按 ${label(requested)} 建组被系统拒绝（${reasonText(reason)}），换下一个")
+            return next()
+        }
+        clearedRetryForIndex = index
+        log("按 ${label(requested)} 建组被系统拒绝（${reasonText(reason)}）：先拆残留组，再重试这个频率一次")
+        clearStaleGroup { attempt(index) }
+    }
+
+    /**
+     * 拆掉可能残留的组，然后 [then]。系统没回话也照 [CLEAR_WAIT_MS] 到点继续，不让清理本身卡死建组。
+     * 只在工作线程上调用，回调也在这里。
+     */
+    private fun clearStaleGroup(then: () -> Unit) {
+        val m = manager
+        val ch = channel
+        if (m == null || ch == null) {
+            handler.postDelayed(then, RETRY_GAP_MS)
+            return
+        }
+        var done = false
+        val finish = Runnable {
+            if (done) return@Runnable
+            done = true
+            handler.postDelayed(then, RETRY_GAP_MS)
+        }
+        try {
+            m.removeGroup(ch, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() {
+                    log("残留组已拆掉，重试")
+                    handler.post(finish)
+                }
+
+                override fun onFailure(reason: Int) {
+                    log("拆残留组被拒（${reasonText(reason)}），照样重试")
+                    handler.post(finish)
+                }
+            })
+        } catch (e: RuntimeException) {
+            log("拆残留组出错（${describe(e)}），照样重试")
+            finish.run()
+        }
+        handler.postDelayed(finish, CLEAR_WAIT_MS)
     }
 
     private fun next() {
         val nextIndex = index + 1
+        clearedRetryForIndex = -1
         handler.postDelayed({ attempt(nextIndex) }, RETRY_GAP_MS)
     }
 
@@ -372,6 +456,8 @@ class WifiDirectGroupOwner(
         )
         InterfaceAddresses.crossCheck(MacText.of(interfaceMac), linkLocal)?.let(log)
         if (source == DirectMacSource.PLACEHOLDER) log("读不到直连网卡的真实 MAC，连接串里的组主 MAC 用占位值（手机认不出组，不会加入）")
+        // 记住这个频率：下次从它开始试。QPlay 只在「会话真正走通」后才记，这里按建组成功记（建成功是必要条件）。
+        preferredFrequency = frequency
         stage = Stage.READY
         holdCellular()
         val group = DirectGroup(ip, networkName, mac, passphrase, frequency, iface, source, requested, frequencyReadBack = !legacy)
@@ -487,6 +573,8 @@ class WifiDirectGroupOwner(
         handler.removeCallbacks(poll)
         handler.removeCallbacks(watch)
         log("直连组没建成：$message")
+        // 系统收下过建组请求却没走通时，组可能半建成：残留组由上层紧接着调的 stop() → end() 拆掉，
+        // 这里不再发一次 removeGroup，免得和 end() 的清理打架（QPlay 的 cleanupFailedStart 同一目的）。
         if (!stopped) events.onFailed(message)
     }
 
@@ -631,6 +719,9 @@ class WifiDirectGroupOwner(
     private fun now() = SystemClock.elapsedRealtime()
 
     private companion object {
+        /** 安卓 9（API 28）：应用还能主动开关 WiFi，10 起只有系统和用户能开。 */
+        const val ANDROID_9 = Build.VERSION_CODES.P
+
         /** 安卓 6～9：组的频率只能靠指定信道定下来，读不回。 */
         val legacy: Boolean get() = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
 

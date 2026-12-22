@@ -124,6 +124,14 @@
             </intent-filter>
         </activity>
 
+        <!-- 中转方案的车机瘦客户端：接收中转手机转发来的音视频并显示/播放、回传触摸。可 adb 启动。 -->
+        <activity
+            android:name=".relay.RelayClientActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:theme="@style/AppTheme" />
+
         <!--
             插线就连（设置「插线时不再弹窗」，默认关，开关启停这个别名）：启用时插上华为、荣耀手机，系统问用不用本应用打开，
             授权框也带「默认使用」勾选框；勾过以后系统直接授权并拉起 MainActivity。停用时系统不认本应用能处理手机，

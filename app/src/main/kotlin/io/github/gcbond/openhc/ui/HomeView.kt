@@ -1,5 +1,7 @@
 package io.github.gcbond.openhc.ui
 
+import io.github.gcbond.openhc.relay.RelayDiscovery
+
 import android.content.Context
 import android.view.Gravity
 import android.view.View
@@ -289,11 +291,13 @@ internal class HomeView(context: Context) : ScrollView(context) {
                 // 要用户动手处理的状态（关 USB 调试、拔线重插、手机迟迟不响应）用提醒色。
                 val warning = wired.phase == Phase.USB_DEBUGGING_ON || wired.phase == Phase.REPLUG_REQUIRED ||
                     wired.step == Step.PHONE_SWITCH_SLOW
-                inner.addView(statusHead(Glyphs.Plug, phaseTitle(context, wired.phase), if (warning) Palette.Warn else Palette.Text))
-                inner.addView(spacerV(if (compactPage) 14f else 24f))
-                wiredBody(inner, wired, warning)
-                inner.addView(spacerV(if (compactPage) 14f else 24f))
-                inner.addView(buttonRow(wiredButtons(wired, actions, onShowProjection)))
+                centered {
+                    inner.addView(statusHead(Glyphs.Plug, phaseTitle(context, wired.phase), if (warning) Palette.Warn else Palette.Text))
+                    inner.addView(spacerV(if (compactPage) 14f else 24f))
+                    wiredBody(inner, wired, warning)
+                    inner.addView(spacerV(if (compactPage) 14f else 24f))
+                    inner.addView(buttonRow(wiredButtons(wired, actions, onShowProjection)))
+                }
             }
             wireless.phase != WirelessPhase.IDLE -> {
                 val qr = wireless.qrCode.takeIf { wireless.phase == WirelessPhase.WAITING_FOR_SCAN }
@@ -772,6 +776,284 @@ internal class HomeView(context: Context) : ScrollView(context) {
             addView(quick, LinearLayout.LayoutParams(each, ViewGroup.LayoutParams.WRAP_CONTENT))
             addView(start, LinearLayout.LayoutParams(each, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = gap })
         }
+    }
+
+    /**
+     * 中转模式首页：只有无线连接，原来的有线位置换成「接收端列表 + 扫描」，勾选接收设备后才允许开始连接。
+     * 正在连 HiCar（非空闲）时沿用原无线卡片（二维码/状态/停止）。
+     */
+    fun renderRelay(
+        wired: ConnectionUiState,
+        wireless: WirelessUiState,
+        identity: IdentityLoader.Result,
+        actions: HomeActions,
+        wirelessActions: WirelessActions,
+        onShowProjection: () -> Unit,
+        onOpenSettings: () -> Unit,
+        onToggleTheme: (Boolean) -> Unit = {},
+        wiredIp: String?,
+        onOpenUsbTether: () -> Unit,
+        receivers: List<RelayDiscovery.ReceiverInfo>,
+        scanning: Boolean,
+        selectedIp: String?,
+        onScan: () -> Unit,
+        onSelect: (RelayDiscovery.ReceiverInfo) -> Unit,
+    ) {
+        val prefs = WirelessPreferences(context)
+        val identityLoaded = identity is IdentityLoader.Result.Loaded
+        val widthDp = resources.displayMetrics.widthPixels / resources.displayMetrics.density
+        val heightDp = resources.displayMetrics.heightPixels / resources.displayMetrics.density
+        compactPage = heightDp < Dimens.CompactHeight
+        val compact = compactPage
+        val sideDp = if (widthDp >= Dimens.WIDE_PAGE_MIN) Dimens.PageSide else Dimens.PageSideNarrow
+        val side = context.dp(sideDp)
+        val wide = widthDp - sideDp * 2 >= WAY_TILE_MIN
+        val fill = wide || heightDp >= widthDp
+        root.removeAllViews()
+        setBackgroundColor(Palette.Background)
+        root.setPadding(side, 0, side, 0)
+        root.layoutParams = (root.layoutParams as? ViewGroup.LayoutParams)?.apply {
+            height = if (fill) ViewGroup.LayoutParams.MATCH_PARENT else ViewGroup.LayoutParams.WRAP_CONTENT
+        } ?: ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        root.addView(
+            topBar(
+                context,
+                start = listOf(
+                    topBarButton(context, context.getString(R.string.action_settings), glyph = Glyphs.Gear, onClick = onOpenSettings),
+                ),
+                end = listOf(appMark(context), pageTitle(context, context.getString(R.string.app_name))),
+                onToggleTheme = onToggleTheme,
+            ),
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = context.dp(if (compact) 10f else 18f)
+            },
+        )
+        identityNotice(identity)?.let { root.addView(it) }
+        val card = when {
+            // 中转模式投屏中：本机不显示画面（画面已转发到接收端），只给「中转中 + 停止」，不提供「回到投屏画面」。
+            wireless.phase == WirelessPhase.PROJECTING -> relayProjectingCard(selectedIp, wirelessActions.onStop, fill)
+            // 扫码/连接中：沿用无线卡片（二维码/进度/停止）——手机扫的是本机二维码。
+            wireless.phase != WirelessPhase.IDLE -> connectCard(
+                wired.withoutIdentityNotice(), wireless, identityLoaded, false, prefs.carHotspot, prefs.usesWifiDirect,
+                actions, wirelessActions, onShowProjection, fill, prefs.lastPhone, quickConnect = false,
+            )
+            else -> relayConnectCard(wireless, wirelessActions, receivers, scanning, selectedIp, onScan, onSelect, wiredIp, onOpenUsbTether, fill)
+        }
+        root.addView(
+            card,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                if (fill) 0 else ViewGroup.LayoutParams.WRAP_CONTENT,
+                if (fill) 1f else 0f,
+            ).apply {
+                topMargin = context.dp(if (compact) 12f else 20f)
+                bottomMargin = context.dp(if (compact) 8f else 12f)
+            },
+        )
+        root.addView(
+            footer(prefs),
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = context.dp(if (compact) 8f else 14f)
+            },
+        )
+    }
+
+    /** 中转模式投屏中卡片：本机不显示画面，只显示「中转中」状态和停止，避免中转端误显示投屏画面。 */
+    private fun relayProjectingCard(selectedIp: String?, onStop: () -> Unit, fill: Boolean): View {
+        val inner = context.column().apply { gravity = Gravity.CENTER_HORIZONTAL }
+        inner.addView(statusHead(Glyphs.Wifi, "中转中", Palette.Text))
+        inner.addView(spacerV(if (compactPage) 10f else 14f))
+        val target = if (selectedIp.isNullOrEmpty()) "接收端" else "接收端（$selectedIp）"
+        inner.addView(line("画面与声音已转发到$target，本机不显示画面。", Palette.Muted))
+        inner.addView(spacerV(if (compactPage) 14f else 20f))
+        inner.addView(buttonRow(listOf(pillButton(context, "停止", primary = false, enabled = true, onClick = onStop))))
+        return cardBox(context, inner, centerVertically = fill)
+    }
+
+    /** 中转模式空闲卡片：扫描 + 接收端列表（点击勾选）+ 开始连接（需先勾选）。 */
+    private fun relayConnectCard(
+        wireless: WirelessUiState,
+        wirelessActions: WirelessActions,
+        receivers: List<RelayDiscovery.ReceiverInfo>,
+        scanning: Boolean,
+        selectedIp: String?,
+        onScan: () -> Unit,
+        onSelect: (RelayDiscovery.ReceiverInfo) -> Unit,
+        wiredIp: String?,
+        onOpenUsbTether: () -> Unit,
+        fill: Boolean,
+    ): View {
+        val inner = context.column().apply { gravity = Gravity.CENTER_HORIZONTAL }
+        inner.addView(statusHead(Glyphs.Wifi, "中转模式", Palette.Text))
+        inner.addView(spacerV(if (compactPage) 10f else 14f))
+        inner.addView(line("扫描并勾选一台接收设备，再点「开始连接」；手机会自动连到本机。", Palette.Muted))
+        // 有线中转：USB 直连时两端要在同一网段——一端开「USB 共享网络」后会自动落到 192.168.42.x。
+        if (wiredIp != null) {
+            inner.addView(line("有线已就绪：$wiredIp（与接收端同网段即可走有线）", Palette.Text2))
+        } else {
+            inner.addView(line("有线未就绪：USB 直连请在系统里开启「USB 共享网络」", Palette.Warn))
+            inner.addView(spacerV(6f))
+            inner.addView(buttonRow(listOf(pillButton(context, "打开 USB 共享设置", primary = false, enabled = true, onClick = onOpenUsbTether))))
+        }
+
+        val scanRow = context.row()
+        val tip = when {
+            scanning -> "扫描中…"
+            receivers.isEmpty() -> "未发现接收设备，点右侧扫描"
+            else -> "发现 ${receivers.size} 台接收设备"
+        }
+        scanRow.addView(
+            line(tip, if (receivers.isEmpty() && !scanning) Palette.Warn else Palette.Muted),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        scanRow.addView(pillButton(context, if (scanning) "扫描中" else "扫描", primary = false, enabled = !scanning, onClick = onScan))
+        inner.addView(scanRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = context.dp(8f)
+        })
+
+        for (r in receivers) {
+            val sel = r.ip == selectedIp
+            val row = context.row().apply {
+                background = context.roundedBackground(
+                    if (sel) Palette.WarnBackground else Palette.Background, 12f, if (sel) Palette.Warn else Palette.Muted,
+                )
+                setPadding(context.dp(12f), context.dp(8f), context.dp(12f), context.dp(8f))
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { onSelect(r) }
+            }
+            row.addView(
+                context.textView("${r.name}  ${r.ip}", sizeSp = UiType.status, color = Palette.Text, bold = sel),
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+            )
+            row.addView(context.textView("${r.width}x${r.height} @${r.fps}", sizeSp = UiType.hint, color = Palette.Muted))
+            inner.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = context.dp(6f)
+            })
+        }
+
+        inner.addView(spacerV(if (compactPage) 14f else 20f))
+        inner.addView(
+            buttonRow(
+                listOf(
+                    pillButton(context, "开始连接", primary = true, enabled = selectedIp != null, wide = true, onClick = wirelessActions.onStart),
+                ),
+            ),
+        )
+        if (selectedIp == null) {
+            inner.addView(spacerV(6f))
+            inner.addView(line("请先扫描并勾选接收设备", Palette.Warn))
+        }
+        return cardBox(context, inner, centerVertically = fill)
+    }
+
+    /** 接收模式首页：镜像中转端的无线入口——显示中转二维码，并可触发中转端的「无线连接 / 快速连接」。 */
+    fun renderReceiver(
+        wireless: WirelessUiState,
+        qr: String?,
+        phaseOrdinal: Int,
+        relayConnected: Boolean,
+        mirrorTitle: String?,
+        mirrorDetail: String?,
+        mirrorNotice: String?,
+        wiredIp: String?,
+        canControl: Boolean,
+        onWireless: () -> Unit,
+        onQuick: () -> Unit,
+        onStop: () -> Unit,
+        onOpenSettings: () -> Unit,
+        onToggleTheme: (Boolean) -> Unit = {},
+    ) {
+        val widthDp = resources.displayMetrics.widthPixels / resources.displayMetrics.density
+        val heightDp = resources.displayMetrics.heightPixels / resources.displayMetrics.density
+        compactPage = heightDp < Dimens.CompactHeight
+        val compact = compactPage
+        val sideDp = if (widthDp >= Dimens.WIDE_PAGE_MIN) Dimens.PageSide else Dimens.PageSideNarrow
+        val side = context.dp(sideDp)
+        root.removeAllViews()
+        setBackgroundColor(Palette.Background)
+        root.setPadding(side, 0, side, 0)
+        root.layoutParams = (root.layoutParams as? ViewGroup.LayoutParams)?.apply {
+            height = ViewGroup.LayoutParams.MATCH_PARENT
+        } ?: ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        root.addView(
+            topBar(
+                context,
+                start = listOf(
+                    topBarButton(context, context.getString(R.string.action_settings), glyph = Glyphs.Gear, onClick = onOpenSettings),
+                ),
+                end = listOf(appMark(context), pageTitle(context, context.getString(R.string.app_name))),
+                onToggleTheme = onToggleTheme,
+            ),
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = context.dp(if (compact) 10f else 18f)
+            },
+        )
+        val inner = context.column().apply { gravity = Gravity.CENTER_HORIZONTAL }
+        val shownTitle = if (phaseOrdinal > 0) (mirrorTitle ?: "接收模式") else "接收模式"
+        inner.addView(statusHead(Glyphs.Wifi, shownTitle, Palette.Text))
+        centered {
+            inner.addView(spacerV(if (compactPage) 10f else 14f))
+            inner.addView(
+                line(
+                    if (relayConnected) "当前连接中转端：已连接" else "当前连接中转端：未连接",
+                    if (relayConnected) Palette.Text2 else Palette.Warn,
+                ),
+            )
+            inner.addView(
+                line(
+                    if (wiredIp != null) "本机有线 IP：$wiredIp" else "本机有线 IP：未就绪",
+                    Palette.Muted,
+                ),
+            )
+            if (qr != null) {
+                inner.addView(spacerV(8f))
+                val sidePx = context.dp(sideDp)
+                val available = (resources.displayMetrics.widthPixels - sidePx * 2 - context.dp(48f))
+                    .coerceAtLeast(context.dp(QrPinLayout.MIN_QR))
+                val qrPx = minOf(available, context.dp(QrPinLayout.MAX_QR)).coerceAtLeast(context.dp(QrPinLayout.FLOOR_QR))
+                inner.addView(
+                    ImageView(context).apply {
+                        setImageBitmap(QrCodes.bitmap(qr, qrPx))
+                        scaleType = ImageView.ScaleType.FIT_CENTER
+                    },
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        gravity = Gravity.CENTER_HORIZONTAL
+                    },
+                )
+            }
+            mirrorDetail?.takeIf { it.isNotBlank() }?.let { inner.addView(line(it, Palette.Text2)) }
+            mirrorNotice?.takeIf { it.isNotBlank() }?.let { inner.addView(line(it, Palette.Warn)) }
+            inner.addView(spacerV(if (compactPage) 12f else 16f))
+            if (phaseOrdinal > 0) {
+                // 连接中：隐藏「快速连接 / 无线连接」，避免重复点击；只留停止。
+                inner.addView(buttonRow(listOf(pillButton(context, "停止", primary = false, enabled = true, onClick = onStop))))
+            } else if (canControl) {
+                inner.addView(
+                    buttonRow(
+                        listOf(
+                            pillButton(context, "快速连接", primary = true, onClick = onQuick),
+                            pillButton(context, "无线连接", primary = false, onClick = onWireless),
+                        ),
+                    ),
+                )
+            } else {
+                inner.addView(line("在设置里填中转设备 IP 且与其同网段，这里就能镜像中转端的连接入口", Palette.Muted))
+            }
+        }
+        root.addView(
+            cardBox(context, inner, centerVertically = true),
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply {
+                topMargin = context.dp(if (compact) 12f else 20f)
+                bottomMargin = context.dp(if (compact) 8f else 12f)
+            },
+        )
+        root.addView(
+            footer(WirelessPreferences(context)),
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = context.dp(if (compact) 8f else 14f)
+            },
+        )
     }
 
     /** 页脚：左边当前模式，右边版本。 */

@@ -48,8 +48,13 @@ internal object CarHome {
         }
     }
 
-    /** 手机暂停了投屏显示服务。[label] 是日志里的连接标识。任意线程。 */
-    fun onProjectionPaused(label: String) {
+    /**
+     * 手机暂停了投屏显示服务。[label] 是日志里的连接标识。任意线程。
+     *
+     * [relayHome]：中转模式下传“通知接收端回桌面”的动作——这时本机（中转手机）不退出，由接收端回桌面；
+     * 为 null 时按普通车机模式处理（本机回车机桌面）。
+     */
+    fun onProjectionPaused(label: String, relayHome: (() -> Unit)? = null) {
         val now = SystemClock.elapsedRealtime()
         main.post {
             val age = now - sessionReadyAt
@@ -59,6 +64,11 @@ internal object CarHome {
                 return@post
             }
             startupPauseSeen = true
+            if (relayHome != null) {
+                DiagLog.i(TAG, "（$label）手机暂停投屏（点了「车机」图标）：通知接收端回其桌面，中转端保持不动")
+                relayHome()
+                return@post
+            }
             val front = activity?.get()
             if (front == null || front.isFinishing) {
                 DiagLog.i(TAG, "（$label）手机暂停投屏（点了「车机」图标）：OpenHC 不在前台，不用处理")

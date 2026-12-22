@@ -314,14 +314,17 @@ internal class SettingsView(context: Context) : ScrollView(context) {
 
     private fun pictureGroup(settings: AppSettings, rebuild: () -> Unit, compact: Boolean): View {
         val rows = mutableListOf<View>()
-
-        // 帧率：自动 + 固定几档。
+        val relayMode = io.github.gcbond.openhc.settings.RelayPreferences(context).isRelay
+        if (relayMode) {
+            rows += rowDescription(context, "中转模式：画面分辨率/帧率/清晰度以「接收端」为准，本机这些设置不生效。")
+        }
         val fpsValues = listOf(0) + DisplayPlan.FPS_CHOICES
         val fpsLabels = fpsValues.map {
             if (it == 0) context.getString(R.string.settings_choice_auto) else context.getString(R.string.settings_fps_fixed, it)
         }
         val videoPrefs = VideoPreferences(context)
         val softwareDecode = videoPrefs.softwareDecode
+        if (!relayMode) {
         rows += choiceRow(
             title = context.getString(R.string.settings_fps),
             options = fpsLabels,
@@ -334,6 +337,7 @@ internal class SettingsView(context: Context) : ScrollView(context) {
         ) { index ->
             settings.fps = fpsValues[index]
             rebuild()
+        }
         }
 
         // 解码方式：硬件优先 / 软件解码。硬件解不动时换软件，帧率低一点但不会把连接拖垮。
@@ -361,6 +365,7 @@ internal class SettingsView(context: Context) : ScrollView(context) {
         // 清晰度。
         val clarityPrefs = ClarityPreferences(context)
         val clarities = VideoClarity.entries
+        if (!relayMode) {
         rows += choiceRow(
             title = context.getString(R.string.settings_clarity),
             options = clarities.map { context.getString(clarityShort(it)) },
@@ -370,9 +375,11 @@ internal class SettingsView(context: Context) : ScrollView(context) {
             clarityPrefs.clarity = clarities[index]
             rebuild()
         }
+        }
 
         // 界面大小：只缩小（100 / 85 / 75 / 65%）。
         val scaleValues = DisplayPlan.UI_SCALE_CHOICES
+        if (!relayMode) {
         rows += choiceRow(
             title = context.getString(R.string.settings_ui_scale),
             options = scaleValues.map { context.getString(R.string.settings_ui_scale_value, it) },
@@ -381,6 +388,7 @@ internal class SettingsView(context: Context) : ScrollView(context) {
         ) { index ->
             settings.uiScalePercent = scaleValues[index]
             rebuild()
+        }
         }
 
         // 全屏显示。
@@ -461,6 +469,30 @@ internal class SettingsView(context: Context) : ScrollView(context) {
     ): View {
         val wirelessPrefs = WirelessPreferences(context)
         val rows = mutableListOf<View>()
+
+        // 运行模式：车机 / 中转 / 接收（默认车机）。中转与接收端需在同一网段或有线连接。
+        val relayPrefs = io.github.gcbond.openhc.settings.RelayPreferences(context)
+        rows += choiceRow(
+            title = "运行模式",
+            options = listOf("车机", "中转", "接收"),
+            selected = relayPrefs.mode,
+            description = "车机：连 HiCar 并在本机显示/播放；中转：连 HiCar 但把画面/声音转发给接收设备；" +
+                "接收：从中转设备收画面/声音并显示、回传触摸。切换后重新点「开始连接」生效。",
+            onSelect = { index ->
+                relayPrefs.mode = index
+                if (index == io.github.gcbond.openhc.settings.RelayPreferences.MODE_RELAY) {
+                    // 中转模式固定用「车机自带热点」，避免中转开本地热点把自己挤出网段。
+                    val wireless = WirelessPreferences(context)
+                    wireless.carHotspot = true
+                    wireless.wifiDirect = false
+                }
+                rebuild()
+                if (index == io.github.gcbond.openhc.settings.RelayPreferences.MODE_RECEIVER) {
+                    Toast.makeText(context, "已切换为接收模式，返回首页查看等待界面", Toast.LENGTH_SHORT).show()
+                }
+            },
+        )
+
 
         // 只用数据线连接。
         rows += switchRow(
@@ -626,6 +658,13 @@ internal class SettingsView(context: Context) : ScrollView(context) {
             // 三项互斥：选一个就把另外两个关掉。
             wirelessPrefs.wifiDirect = index == 1
             wirelessPrefs.carHotspot = index == 2
+            // 中转模式依赖「车机自带热点」；一旦无线方式换成别的，运行模式自动回到车机。
+            if (index != 2) {
+                val relay = io.github.gcbond.openhc.settings.RelayPreferences(context)
+                if (relay.mode == io.github.gcbond.openhc.settings.RelayPreferences.MODE_RELAY) {
+                    relay.mode = io.github.gcbond.openhc.settings.RelayPreferences.MODE_CAR
+                }
+            }
             rebuild()
         }
     }
@@ -693,6 +732,43 @@ internal class SettingsView(context: Context) : ScrollView(context) {
                 topMargin = context.dp(6f)
             },
         )
+        return inner
+    }
+
+    /** 中转端口固定（不可改），这里只填接收模式要连的中转设备 IP。 */
+    private fun relayFields(rebuild: () -> Unit): View {
+        val prefs = io.github.gcbond.openhc.settings.RelayPreferences(context)
+        val inner = context.column()
+        inner.addView(
+            detailNote(
+                context,
+                "中转监听端口固定为 ${io.github.gcbond.openhc.settings.RelayPreferences.DEFAULT_PORT}（音频 ${io.github.gcbond.openhc.settings.RelayPreferences.DEFAULT_PORT + 1}），不可改。" +
+                    "接收模式填中转设备 IP；两者需在同一网段或有线连接。",
+            ),
+        )
+        val ipInput = EditText(context).apply {
+            hint = "接收模式：中转设备 IP（如 192.168.1.16）"
+            setText(prefs.serverIp)
+            inputType = InputType.TYPE_CLASS_TEXT
+            setSingleLine(true)
+            setTextColor(Palette.Text)
+            setHintTextColor(Palette.Muted)
+        }
+        inner.addView(ipInput, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            leftMargin = context.dp(14f)
+            rightMargin = context.dp(14f)
+            topMargin = context.dp(6f)
+        })
+        val saveRow = context.row()
+        saveRow.addView(actionButton(context, "保存") {
+            prefs.serverIp = ipInput.text.toString().trim()
+            Toast.makeText(context, "已保存", Toast.LENGTH_SHORT).show()
+            rebuild()
+        })
+        inner.addView(saveRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            leftMargin = context.dp(14f)
+            topMargin = context.dp(8f)
+        })
         return inner
     }
 

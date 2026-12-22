@@ -29,6 +29,7 @@ import io.github.gcbond.openhc.connection.DeviceInfo
 import io.github.gcbond.openhc.connection.DisplayPlan
 import io.github.gcbond.openhc.connection.VideoClarity
 import io.github.gcbond.openhc.connection.withClarity
+import io.github.gcbond.openhc.core.session.DisplaySettings
 import io.github.gcbond.openhc.core.common.identity.HostIdentity
 import io.github.gcbond.openhc.core.hisight.AccessUnit
 import io.github.gcbond.openhc.core.hisight.AccessUnitSink
@@ -44,7 +45,12 @@ import io.github.gcbond.openhc.core.session.WirelessOutput
 import io.github.gcbond.openhc.core.session.WirelessReceiverConfig
 import io.github.gcbond.openhc.core.session.WirelessReceiverSession
 import io.github.gcbond.openhc.core.session.WirelessRunnerBridge
+import io.github.gcbond.openhc.core.dmsdp.audio.AudioStreamListener
 import io.github.gcbond.openhc.input.MediaKeys
+import io.github.gcbond.openhc.relay.RelayServer
+import io.github.gcbond.openhc.relay.RemoteAudioSink
+import io.github.gcbond.openhc.relay.RemoteVideoSink
+import io.github.gcbond.openhc.settings.RelayPreferences
 import io.github.gcbond.openhc.platform.bluetooth.BleBeacon
 import io.github.gcbond.openhc.platform.bluetooth.BluetoothStatus
 import io.github.gcbond.openhc.platform.bluetooth.RfcommClient
@@ -644,6 +650,23 @@ class WirelessController(
                 "声明 ${display.fps} 帧，${if (videoPrefs.softwareDecode) "软件解码" else "硬件优先"}）",
         )
         val clarity = ClarityPreferences(app).clarity
+        // 中转模式：改用「接收端」上报的分辨率/帧率，而不是本机屏幕的（接收端才是真正显示的一方）。
+        val baseDisplay = display.withClarity(clarity)
+        val relayPrefs = io.github.gcbond.openhc.settings.RelayPreferences(app)
+        val finalDisplay = if (relayPrefs.isRelay && relayPrefs.recvWidth > 0 && relayPrefs.recvHeight > 0) {
+            // 用「接收端(真车机)」上报名画布参数（宽高 + dpi + density + 帧率），使布局/卡片比例与接收端车机模式一致。
+            DisplaySettings(
+                width = relayPrefs.recvWidth,
+                height = relayPrefs.recvHeight,
+                fps = if (relayPrefs.recvFps > 0) relayPrefs.recvFps else baseDisplay.fps,
+                dpi = if (relayPrefs.recvDpi > 0) relayPrefs.recvDpi else baseDisplay.dpi,
+                density = if (relayPrefs.recvDensity > 0f) relayPrefs.recvDensity.toDouble() else baseDisplay.density,
+                gop = baseDisplay.gop,
+                bitrate = baseDisplay.bitrate,
+            )
+        } else {
+            baseDisplay
+        }
         val audio = AudioPreferences(app).toSettings()
         val mic = AudioPreferences(app).micSettings(MicPermission.granted(app))
         // 外置 dongle：快速连接（车机拨手机）手机端不配合拨入（PN 应答后 SABME 静默），
@@ -657,7 +680,7 @@ class WirelessController(
             WirelessReceiverConfig(
                 identity = identity,
                 bluetoothAddress = address,
-                display = display.withClarity(clarity),
+                display = finalDisplay,
                 trustStore = trustStore,
                 supportsUsb = true,
                 touchInput = true,
@@ -723,6 +746,15 @@ class WirelessController(
             ),
         )
         current.runner.start()
+        current.relayServer?.start()
+        if (current.relayEnabled) {
+            // 通知选中的接收端连过来（带上本机在「接收端所在网段」的 IP），接收端收到后自动连本机 relay。
+            val recvIp = io.github.gcbond.openhc.settings.RelayPreferences(app).selectedIp
+            val relayIp = io.github.gcbond.openhc.relay.RelayDiscovery.localIpv4(recvIp)
+            if (relayIp != null && recvIp.isNotEmpty()) {
+                Thread({ io.github.gcbond.openhc.relay.RelayDiscovery.requestConnect(recvIp, relayIp) }, "RelayNotify").start()
+            }
+        }
         watchTermination(current)
     }
 
@@ -1215,7 +1247,24 @@ class WirelessController(
         /** 这次连的手机的蓝牙地址：主动回连时是拨的那台，扫码时手机经蓝牙连上来才知道；投屏开始后记进「连成功过的手机」。 */
         var phoneAddress: String? = reconnect?.address
 
-        val sink = ForwardingSink()
+        /** 是否“中转手机”模式：本机不解码/不放音，音视频经 TCP 转发给车机瘦客户端。 */
+        val relayEnabled = RelayPreferences(app).isRelay
+
+        /** 中转服务端：车机瘦客户端连进来，收输入、发音视频；非中转模式为 null。 */
+        val relayServer: RelayServer? = if (relayEnabled) {
+            RelayServer(
+                RelayPreferences(app).port,
+                onInput = { input -> sendInput(input) },
+                onControl = { cmd ->
+                    if (cmd == io.github.gcbond.openhc.relay.RelayProtocol.CTRL_STOP) this@WirelessController.stop()
+                },
+                log = { msg -> AppLog.i(TAG, "[relay] $msg") },
+            )
+        } else null
+        private val remoteVideoSink = relayServer?.let { s -> RemoteVideoSink { bytes, ptsUs -> s.sendVideo(bytes, ptsUs) } }
+        private val remoteAudioSink = relayServer?.let { s -> RemoteAudioSink { p -> s.sendAudio(p) } }
+
+        val sink = ForwardingSink().also { if (relayEnabled) it.target = remoteVideoSink }
         val startedAt = SystemClock.elapsedRealtime()
 
         /** 车机媒体键的去处（[MediaKeys]）：按键在主线程上转进来，投到协议线程上经桥接发给手机。 */
@@ -1231,7 +1280,7 @@ class WirelessController(
          * 声音出口：音频回调在协议线程上，收尾时在执行器停下之后关。日志里的连接编号加上偏移，和有线的区分开。
          * 车机这边的焦点变化投到协议线程上经桥接发给手机。
          */
-        val audio: AudioOutput = AudioOutput(
+        val audio: AudioOutput? = if (relayEnabled) null else AudioOutput(
             app, AUDIO_ID_BASE + id,
             wireless = true,
             mediaFocusChanged = { held -> MediaKeys.mediaFocus(keys, held) },
@@ -1239,7 +1288,8 @@ class WirelessController(
 
         /** 车机麦克风入口：采到的声音投到协议线程上送给手机；收尾时在执行器停下之后关。 */
         val mic: MicInput = MicInput(app, AUDIO_ID_BASE + id)
-        val session: WirelessReceiverSession = WirelessReceiverSession(config, sink, audio, mic)
+        private val audioListener: AudioStreamListener = audio ?: remoteAudioSink ?: AudioStreamListener.NONE
+        val session: WirelessReceiverSession = WirelessReceiverSession(config, sink, audioListener, mic)
 
         private val results = RunnerResults()
         val executor = WirelessPlatformExecutor(
@@ -1427,7 +1477,18 @@ class WirelessController(
         if (event is SessionEvent.VideoNegotiated) prepareDecoder(current, event.video)
         // 回车机桌面（点「车机」图标）：在协议线程上直接投给界面层，不等调度线程。
         if (event is SessionEvent.DeviceSessionReady) CarHome.onDeviceSessionReady()
-        if (event is SessionEvent.ProjectionPaused) CarHome.onProjectionPaused("无线 #${current.id}")
+        if (event is SessionEvent.ProjectionPaused) {
+            // 点「车机」图标：中转模式让接收端回桌面（本机保持中转），本机直接投屏时才自己回桌面。
+            if (current.relayEnabled) {
+                CarHome.onProjectionPaused("无线 #${current.id}") {
+                    // 双通道：即时帧 + 每秒轮询的序号（连接关闭时帧可能丢，序号由接收端轮询兜底）。
+                    io.github.gcbond.openhc.relay.RelayHomeSignal.bump()
+                    current.relayServer?.sendControl(io.github.gcbond.openhc.relay.RelayProtocol.CMD_REMOTE_HOME)
+                }
+            } else {
+                CarHome.onProjectionPaused("无线 #${current.id}")
+            }
+        }
         post { onSessionEvent(current, event) }
     }
 
@@ -1495,6 +1556,8 @@ class WirelessController(
     }
 
     private fun prepareDecoder(current: Attempt, video: VideoParameters) {
+        // 中转模式：本机不解码，视频帧已在 [ForwardingSink] 旁路给车机，这里什么都不建。
+        if (current.relayEnabled) return
         val decoder = current.videoDecoder ?: VideoDecoder(DecoderListener(current.id), current.videoOptions).also {
             current.videoDecoder = it
             current.sink.target = it
@@ -1502,7 +1565,7 @@ class WirelessController(
         }
         // 有视频流了：让音频改用薄缓冲。视频解码到上屏只要 13ms，音频厚缓冲却要 1000ms，
         // 差一秒就是音画不同步（实测安卓 9 车机播视频时很明显）。
-        current.audio.onVideoActive(true)
+        current.audio?.onVideoActive(true)
         decoder.prepare(video.width, video.height, video.fps)
     }
 
@@ -1555,8 +1618,9 @@ class WirelessController(
         // 1. 协议层：会话按顺序收尾（TEARDOWN、关蓝牙、拆 WiFi 网络）；已经结束时立即返回，否则最多阻塞几秒。
         current.runner.close()
         // 2. 声音、解码器：执行器已经停了，不会再有回调。
-        current.audio.close()
+        current.audio?.close()
         current.mic.close()
+        current.relayServer?.stop()
         current.sink.target = null
         current.videoDecoder?.close()
         current.videoDecoder = null

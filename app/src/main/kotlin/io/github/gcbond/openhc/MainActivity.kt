@@ -16,6 +16,11 @@ import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import io.github.gcbond.openhc.audio.MicPermission
 import io.github.gcbond.openhc.connection.ConnectionController
 import io.github.gcbond.openhc.connection.DeviceInfo
@@ -168,8 +173,18 @@ class MainActivity : Activity() {
 
         if (savedInstanceState == null) handleLaunch(intent)
         observe()
-        registerReceiver(relayPausedReceiver, android.content.IntentFilter(io.github.gcbond.openhc.relay.RelayClientActivity.ACTION_RELAY_PAUSED))
-        registerReceiver(usbStateReceiver, android.content.IntentFilter("android.hardware.usb.action.USB_STATE"))
+        // 安卓 14（targetSdk 34+）起，动态注册非系统广播必须显式声明导出标志，否则直接 SecurityException 闪退。
+        // 这两个都是本应用自己发的广播，用 RECEIVER_NOT_EXPORTED；低版本由 ContextCompat 自动走老接口。
+        ContextCompat.registerReceiver(
+            this, relayPausedReceiver,
+            android.content.IntentFilter(io.github.gcbond.openhc.relay.RelayClientActivity.ACTION_RELAY_PAUSED),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        ContextCompat.registerReceiver(
+            this, usbStateReceiver,
+            android.content.IntentFilter("android.hardware.usb.action.USB_STATE"),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
     }
 
     /**
@@ -232,6 +247,37 @@ class MainActivity : Activity() {
             Screen.SETTINGS -> showSettings()
             Screen.PROJECTION -> showProjection()
         }
+        applySafeArea()
+    }
+
+    /**
+     * 安卓 15/16（targetSdk 35+）强制边到边：窗口不再自动让出状态栏和导航栏，
+     * 自绘的首页 / 设置页顶部会被状态栏压住、底部按钮落到导航栏下面。
+     * 这里统一把系统栏 + 挖孔安全区补成根布局的内边距，进投屏页时归零（投屏画面铺满整屏）；
+     * 状态栏 / 导航栏图标颜色跟随深浅色主题。
+     */
+    private fun applySafeArea() {
+        val projection = screen == Screen.PROJECTION
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        val controller = WindowCompat.getInsetsController(window, root)
+        controller.isAppearanceLightStatusBars = !io.github.gcbond.openhc.ui.Palette.dark
+        controller.isAppearanceLightNavigationBars = !io.github.gcbond.openhc.ui.Palette.dark
+        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            val cutout = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
+            if (projection) {
+                v.setPadding(0, 0, 0, 0)
+            } else {
+                v.setPadding(
+                    maxOf(bars.left, cutout.left),
+                    maxOf(bars.top, cutout.top),
+                    maxOf(bars.right, cutout.right),
+                    maxOf(bars.bottom, cutout.bottom),
+                )
+            }
+            insets
+        }
+        ViewCompat.requestApplyInsets(root)
     }
 
     private fun showHome(

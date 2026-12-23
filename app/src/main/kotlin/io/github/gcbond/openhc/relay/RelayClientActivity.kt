@@ -20,11 +20,13 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.content.ContextCompat
 import io.github.gcbond.openhc.core.hisight.HiSightInput
 import io.github.gcbond.openhc.platform.media.AudioPlayer
 import io.github.gcbond.openhc.platform.media.AudioTuning
 import io.github.gcbond.openhc.platform.media.AudioUsage
 import io.github.gcbond.openhc.platform.media.VideoDecoder
+import io.github.gcbond.openhc.projection.SystemBars
 import io.github.gcbond.openhc.settings.AudioPreferences
 import io.github.gcbond.openhc.settings.RelayPreferences
 
@@ -63,14 +65,8 @@ class RelayClientActivity : Activity() {
         }
     }
 
-    @Suppress("DEPRECATION")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.decorView.systemUiVisibility = (
-            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_FULLSCREEN or
-                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
-                View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-            )
         val prefs = RelayPreferences(this)
 
         val root = FrameLayout(this)
@@ -108,10 +104,12 @@ class RelayClientActivity : Activity() {
         })
         root.addView(overlay, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         setContentView(root)
-        registerReceiver(stopReceiver, IntentFilter().apply {
+        SystemBars.hide(window, root)
+        // 安卓 14（targetSdk 34+）起必须声明导出标志，否则进入接收端页直接 SecurityException 闪退。
+        ContextCompat.registerReceiver(this, stopReceiver, IntentFilter().apply {
             addAction(ACTION_RELAY_STOPPED)
             addAction(ACTION_RELAY_HOME)
-        })
+        }, ContextCompat.RECEIVER_NOT_EXPORTED)
 
         decoder = VideoDecoder(object : VideoDecoder.Listener {
             override fun onVideoSizeChanged(width: Int, height: Int) {
@@ -178,15 +176,10 @@ class RelayClientActivity : Activity() {
         finish()
     }
 
-    @Suppress("DEPRECATION")
     override fun onResume() {
         super.onResume()
         // 从桌面回来时重新铺满：沉浸式标记在退后台后会丢，否则上下露出系统栏。
-        window.decorView.systemUiVisibility = (
-            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_FULLSCREEN or
-                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
-                View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-            )
+        if (::view.isInitialized) SystemBars.hide(window, view)
     }
 
     private fun startClient(host: String) {

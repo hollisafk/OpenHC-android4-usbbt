@@ -2,7 +2,9 @@
 
 **OpenHC 是运行在安卓车机上的开源 HiCar 接收端。** 华为 / 荣耀手机可通过 USB 有线或无线方式连接车机并投屏。
 
-> 本项目衍生自 [LinkeZhang/OpenHC](https://github.com/LinkeZhang/OpenHC) 的 `android4-support` 分支，基线为 `0.3.8-android4`。本仓库在上游基础上增加外置 USB 蓝牙支持、扫码直连与横屏地图手势修复等改动。完整修改与验证记录见 [FORK_NOTES.md](FORK_NOTES.md)。本项目采用 GPL-3.0 许可证。
+> **归档说明**：本仓库的外置 USB 蓝牙版已合并进上游 [LinkeZhang/OpenHC `android4-support` 分支](https://github.com/LinkeZhang/OpenHC/tree/android4-support)。后续更新请以上游为准；如无意外，**本仓库不再更新**，仅保留源码与已发布的 Release 供归档查阅。
+>
+> 本项目衍生自 [LinkeZhang/OpenHC](https://github.com/LinkeZhang/OpenHC) 的 `android4-support` 分支，基线为 `0.3.9-android4`。本仓库在上游基础上增加外置 USB 蓝牙支持、扫码直连与横屏地图手势修复等改动。完整修改与验证记录见 [FORK_NOTES.md](FORK_NOTES.md)。本项目采用 GPL-3.0 许可证。
 >
 > 本项目不是华为或任何车企的官方产品，HiCar 为华为技术有限公司商标。仅供学习与研究使用。
 
@@ -10,12 +12,12 @@
 
 ## 版本与主要改动
 
-本仓库是适配安卓 4.1 起车机的独立分支（`minSdk 16`），不是上游主线的安卓 6.0 版本。2026-12-15 已同步上游 0.3.3～0.3.8（用户态 TCP 协议栈、通话音频、音量键、通道号失效清理等）。相较于上游 `android4-support` 基线，主要改动如下：
+本仓库是适配安卓 4.1 起车机的独立分支（`minSdk 16`），不是上游主线的安卓 6.0 版本。已同步上游 `android4-support` 至 `0.3.9-android4`（用户态 TCP 协议栈、通话音频、音量键、通道号失效清理、中转模式等）。相较于上游基线，本仓库的主要改动如下（现已合并回上游）：
 
 - **无线连接支持外置 USB 蓝牙**：针对 CSR8510 A10 适配器，在应用层实现 USB HCI、L2CAP、RFCOMM 和 SDP 协议栈，可作为车机内置蓝牙之外的无线连接方案。
 - **改善无线连接流程**：扫码直连时不再错误预开车机热点；扫码连接与快速回连采用各自对应的广播策略。
 - **修复横屏地图卡片手势**：满足横屏条件时，HiCar 首页地图卡片支持单指拖动和双指缩放。
-- **其他稳定性修复**：包括 USB 蓝牙控制器探活、HCI 回执处理、设置页布局等。完整修改与验证记录见 [FORK_NOTES.md](FORK_NOTES.md)。
+- **其他稳定性修复**：包括 USB 蓝牙控制器探活、HCI 回执处理、设置页布局、WiFi 直连组建组自愈（主动开 WiFi / 清残留组重试 / 记住成功频率），以及 Android 14+ 动态广播导出标志与边到边安全区适配。完整修改与验证记录见 [FORK_NOTES.md](FORK_NOTES.md)。
 
 ## 适用范围与连接方式
 
@@ -53,7 +55,7 @@
 
 ## 报告问题
 
-请在[本仓库 Issues](https://github.com/hollisafk/OpenHC-android4-usbbt/issues)中说明车机型号与 Android 版本、手机型号与系统版本、连接方式（有线 / 无线 / 外置蓝牙），并附上复现步骤和相关日志（可使用 ADB 的 `logcat` 获取）。
+由于本仓库已停止更新，后续问题与建议请提交到[上游 Issues](https://github.com/LinkeZhang/OpenHC/issues)，并说明车机型号与 Android 版本、手机型号与系统版本、连接方式（有线 / 无线 / 外置蓝牙），附上复现步骤和相关日志（可使用 ADB 的 `logcat` 获取）。
 
 ## 从源码构建
 
